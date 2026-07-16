@@ -670,7 +670,12 @@ local function collect_result(result)
         end
         -- Store the NULL sentinel (not Lua nil) so the column slot is preserved:
         -- table.insert/ipairs/# all mishandle nil holes and would misalign rows.
-        row_data[col + 1] = value ~= nil and value or M.NULL
+        -- Must use an explicit nil check, not `value and value or NULL`: the
+        -- latter turns a legitimate boolean `false` into the NULL sentinel.
+        if value == nil then
+          value = M.NULL
+        end
+        row_data[col + 1] = value
       end
       rows[#rows + 1] = row_data
     end
