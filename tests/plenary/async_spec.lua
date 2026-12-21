@@ -82,10 +82,37 @@ describe('async execution', function()
     local done, result, err = wait()
     assert.is_true(done)
     assert.is_nil(result)
-    assert.matches('Interrupted', err)
+    if query_module.engine == 'v2' then
+      assert.equals(query_module.CANCELLED, err)
+    else
+      assert.matches('Interrupted', err)
+    end
 
     local after = assert(query_module.execute_query(conn, 'SELECT 5 AS x'))
     assert.same({ { 5 } }, after.rows)
+  end)
+
+  it('refuses a second query while one runs, and the first completes (v2)', function()
+    if query_module.engine ~= 'v2' then
+      return pending('v2 engine only')
+    end
+    local wait = run_async(query_module.execute_query_async, LONG_QUERY)
+    vim.wait(30)
+
+    local sync_result, sync_err = query_module.execute_query(conn, 'SELECT 1')
+    assert.is_nil(sync_result)
+    assert.matches('Connection busy', sync_err)
+    local async_err
+    local cancel = query_module.execute_query_async(conn, 'SELECT 2', function(_, e)
+      async_err = e
+    end)
+    assert.is_nil(cancel)
+    assert.matches('Connection busy', async_err)
+
+    local done, result, err = wait(60000)
+    assert.is_true(done)
+    assert.is_nil(err)
+    assert.equals(1, result.row_count)
   end)
 
   it('reports execution errors through the callback', function()
@@ -139,5 +166,58 @@ describe('async execution', function()
     end)
     assert.is_nil(cancel)
     assert.equals('Query has 2 parameter(s) but 1 value(s) supplied', err)
+  end)
+end)
+
+describe('cancelling through the plugin (v2)', function()
+  local duckdb, notify, messages, session_path
+
+  before_each(function()
+    package.loaded['duckdb'] = nil
+    package.loaded['duckdb.query'] = nil
+    duckdb = require('duckdb')
+    session_path = vim.fn.tempname() .. '.db'
+    duckdb.setup({ engine = 'v2', session_path = session_path })
+    messages = {}
+    notify = vim.notify
+    vim.notify = function(msg, level)
+      messages[#messages + 1] = { msg = msg, level = level }
+    end
+  end)
+
+  after_each(function()
+    vim.notify = notify
+    duckdb.close_session()
+    os.remove(session_path)
+    os.remove(session_path .. '.wal')
+    require('duckdb.query').use_engine('v1')
+  end)
+
+  it('shows a cancellation notice, not an error, and the session stays usable', function()
+    if require('duckdb.query').engine ~= 'v2' then
+      return pending('needs libduckdb >= 2.0')
+    end
+    duckdb.query_session_async(LONG_QUERY)
+    assert.is_not_nil(duckdb._inflight)
+    vim.wait(50)
+    assert.is_true(duckdb.cancel())
+    vim.wait(20000, function()
+      return duckdb._inflight == nil
+    end, 5)
+    assert.is_nil(duckdb._inflight)
+
+    local cancelled, errors = false, {}
+    for _, m in ipairs(messages) do
+      if m.msg == '[DuckDB] Query cancelled' and m.level == vim.log.levels.INFO then
+        cancelled = true
+      elseif m.level == vim.log.levels.ERROR then
+        errors[#errors + 1] = m.msg
+      end
+    end
+    assert.is_true(cancelled)
+    assert.same({}, errors)
+
+    local result = assert(require('duckdb.query').execute_query(duckdb.session_connection(), 'SELECT 7'))
+    assert.same({ { 7 } }, result.rows)
   end)
 end)

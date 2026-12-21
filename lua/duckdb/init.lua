@@ -322,8 +322,12 @@ end
 ---`on_result(result, err, execution_time_ms)` handles the resolved outcome.
 ---
 ---@param start_fn fun(on_complete: fun(result: QueryResult?, err: string?)): DuckDBConnection?
+---A cancelled query (`query.CANCELLED`, v2 engine) gets a cancellation notice
+---instead of `on_result`, then `on_cancel` if given.
+---
 ---@param on_result fun(result: QueryResult?, err: string?, execution_time_ms: number)
-local function run_async(start_fn, on_result)
+---@param on_cancel fun()? Runs after a cancellation, e.g. to recover a session
+local function run_async(start_fn, on_result, on_cancel)
   local start_time = vim.uv and vim.uv.hrtime() or vim.loop.hrtime()
 
   -- Liveness flag for the spinner. Flipped synchronously the instant the work
@@ -364,6 +368,14 @@ local function run_async(start_fn, on_result)
     completed = true
     stop_spinner()
     M._inflight = nil
+
+    if err == query_module.CANCELLED then
+      vim.notify("[DuckDB] Query cancelled", vim.log.levels.INFO)
+      if on_cancel then
+        on_cancel()
+      end
+      return
+    end
 
     local end_time = vim.uv and vim.uv.hrtime() or vim.loop.hrtime()
     on_result(result, err, math.floor((end_time - start_time) / 1000000))
@@ -477,7 +489,9 @@ function M.query_script_async(script, opts)
       )
     end
     display_result(result, script, execution_time_ms, opts)
-  end)
+  end, use_session and function()
+    M.recover_session(conn)
+  end or nil)
 end
 
 ---Execute a parameterized query asynchronously. `values` are bound positionally
@@ -649,7 +663,11 @@ function M.query_session_async(query, opts)
 
   run_async(function(on_complete)
     -- Session connection is long-lived: do NOT close it in the callback.
-    return query_module.execute_query_async(conn, query, on_complete, { interval_ms = opts.interval_ms })
+    -- run_async needs the connection back, not execute_query_async's cancel function.
+    if not query_module.execute_query_async(conn, query, on_complete, { interval_ms = opts.interval_ms }) then
+      return nil
+    end
+    return conn
   end, function(result, query_err, execution_time_ms)
     if not result then
       vim.notify(string.format("[DuckDB] Query failed: %s", query_err), vim.log.levels.ERROR)
@@ -657,6 +675,8 @@ function M.query_session_async(query, opts)
       return
     end
     display_result(result, query, execution_time_ms, opts)
+  end, function()
+    M.recover_session(conn)
   end)
 end
 

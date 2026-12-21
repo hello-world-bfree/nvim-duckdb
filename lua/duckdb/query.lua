@@ -19,6 +19,11 @@ M.NULL = setmetatable({}, {
   end,
 })
 
+---The `err` an async callback receives when the query was cancelled rather
+---than failed: `callback(nil, M.CANCELLED)`. Only the v2 engine reports it; v1
+---reports a cancelled query as an INTERRUPT error. Compare by value.
+M.CANCELLED = "Query cancelled"
+
 ---Test whether a result-row value is SQL NULL.
 ---@param value any
 ---@return boolean

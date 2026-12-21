@@ -623,6 +623,29 @@ end
 -- Execution
 -- ============================================================================
 
+local BUSY_MESSAGE = "[RESOURCE_IN_USE] Connection busy: a query is already running on this connection"
+
+---statement_execute with its error taken. ERROR_RESOURCE_IN_USE is mapped to
+---the "connection busy" message here only: from this call it can only mean a
+---statement still running on the connection, while elsewhere (attach, for
+---one) the same code means something else.
+---@param conn ffi.cdata* duckdb_v2_connection_handle
+---@param statement ffi.cdata* duckdb_v2_sql_statement_handle[1], borrowed
+---@param values ffi.cdata*? duckdb_v2_value_handle[count], borrowed
+---@param count integer
+---@param result ffi.cdata* duckdb_v2_result_handle[1] receiving the result
+---@return string? error
+---@return integer? code
+local function execute_statement(conn, statement, values, count, result)
+  local err = ffi.new("duckdb_v2_error_info_handle[1]")
+  local code = duckdb_ffi.C.duckdb_v2_statement_execute(conn, statement[0], nil, values, count, result, err)
+  local msg, c = take_error(code, err)
+  if c == duckdb_ffi.v2_error.RESOURCE_IN_USE then
+    msg = BUSY_MESSAGE
+  end
+  return msg, c
+end
+
 ---Parse `sql` and run every statement. Returns the result v1's duckdb_query
 ---returns, found by probing 2.0.1: the first row-producing statement's result
 ---if there is one, otherwise the last statement's. Empty SQL gives an empty
@@ -652,7 +675,7 @@ local function run_sql(connection, sql)
     if msg or stmt[0] == nil then
       break
     end
-    msg, code = take_error(C.duckdb_v2_statement_execute(conn, stmt[0], nil, nil, 0, result, err), err)
+    msg, code = execute_statement(conn, stmt, nil, 0, result)
     C.duckdb_v2_sql_statement_destroy(stmt)
     if msg then
       break
@@ -859,10 +882,7 @@ local function drive_async(connection, statement, values, count, callback, inter
   local S = duckdb_ffi.v2_step_status
   local err = ffi.new("duckdb_v2_error_info_handle[1]")
   local result = ffi.new("duckdb_v2_result_handle[1]")
-  local msg = take_error(
-    C.duckdb_v2_statement_execute(connection.conn[0], statement[0], nil, values, count, result, err),
-    err
-  )
+  local msg = execute_statement(connection.conn[0], statement, values, count, result)
   if msg then
     callback(nil, msg)
     return false
@@ -912,9 +932,7 @@ local function drive_async(connection, statement, values, count, callback, inter
       elseif s == S.FINISHED then
         return settle(finish_collector(collector), nil)
       elseif s == S.CANCELLED then
-        -- v1 surfaces an interrupted query as this error; task 4.4 replaces
-        -- it with a cancelled outcome.
-        return settle(nil, "[INTERRUPT] INTERRUPT Error: Interrupted!")
+        return settle(nil, query_module().CANCELLED)
       else
         return -- WAITING: the work runs on DuckDB's threads; tick again later.
       end
@@ -927,7 +945,9 @@ local function drive_async(connection, statement, values, count, callback, inter
 end
 
 ---Execute a query without blocking the Neovim event loop, stepping its result
----from a timer. Cancellable through the returned function or M.interrupt.
+---from a timer. Cancellable through the returned function or M.interrupt; a
+---cancelled query calls back with `(nil, query.CANCELLED)`, not an error.
+---While it runs, any other query on the connection fails "connection busy".
 ---@param connection DuckDBConnection
 ---@param query string One SQL statement
 ---@param callback fun(result: QueryResult?, err: string?) Invoked on completion
