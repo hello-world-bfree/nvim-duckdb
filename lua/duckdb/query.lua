@@ -1482,4 +1482,38 @@ function M.get_referenced_tables(connection, query, qualified)
   return tables, nil
 end
 
+-- The v1 public functions, captured before any swap so use_engine("v1") can
+-- restore them after a v2 swap.
+local v1_impl = {}
+for name, value in pairs(M) do
+  if type(value) == "function" then
+    v1_impl[name] = value
+  end
+end
+
+---Name of the engine currently installed on this module.
+---@type "v1"|"v2"
+M.engine = "v1"
+
+---Install an execution engine's public functions on this module table, so every
+---module that requires `duckdb.query` uses it. Open connections must be closed
+---before switching: their handles belong to the previous engine's C API.
+---@param name "v1"|"v2"
+function M.use_engine(name)
+  if name ~= "v1" and name ~= "v2" then
+    error(string.format('[DuckDB] Invalid engine %s: must be "v1" or "v2"', vim.inspect(name)), 2)
+  end
+  for fn_name, fn in pairs(v1_impl) do
+    M[fn_name] = fn
+  end
+  if name == "v2" then
+    for fn_name, fn in pairs(require("duckdb.query_v2")) do
+      if type(fn) == "function" then
+        M[fn_name] = fn
+      end
+    end
+  end
+  M.engine = name
+end
+
 return M

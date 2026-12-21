@@ -17,6 +17,7 @@ local validate_module = require("duckdb.validate")
 ---@field default_format string Default export format (csv, json, table)
 ---@field history_limit number Maximum query history entries (default: 500)
 ---@field scratch_path string? Custom scratch buffer path (nil = stdpath('cache')/duckdb_scratch.sql)
+---@field engine "v1"|"v2" Execution engine: "v1" (default) or "v2" (needs libduckdb >= 2.0; restart to change)
 ---@field inline_preview boolean Enable inline result previews
 ---@field inline_preview_debounce_ms number Debounce for inline previews (default: 500)
 ---@field hover_stats boolean Enable hover stats on K
@@ -34,7 +35,12 @@ M.config = {
   inline_preview_debounce_ms = 500,
   hover_stats = true,
   session_path = nil,
+  engine = "v1",
 }
+
+-- The spec allows one "v2 unavailable" warning per Neovim session, however many
+-- times setup() runs.
+local v2_fallback_warned = false
 
 -- The persistent on-disk session connection, opened lazily and reused across
 -- calls so that imports / CREATE / scratch results survive between queries (and
@@ -126,7 +132,29 @@ function M.setup(opts)
     end
   end
 
+  if opts.engine ~= nil and opts.engine ~= "v1" and opts.engine ~= "v2" then
+    vim.notify(string.format('[DuckDB] Invalid engine %s: must be "v1" or "v2"', vim.inspect(opts.engine)),
+      vim.log.levels.ERROR)
+    return
+  end
+
   M.config = vim.tbl_deep_extend("force", M.config, opts)
+
+  local engine = M.config.engine
+  if engine == "v2" and not ffi_module.has_v2 then
+    if not v2_fallback_warned then
+      v2_fallback_warned = true
+      vim.notify('[DuckDB] The "v2" engine needs DuckDB C API v2 (libduckdb >= 2.0), which is unavailable; '
+        .. 'using the "v1" engine', vim.log.levels.WARN)
+    end
+    engine = "v1"
+  end
+  if engine ~= query_module.engine then
+    -- A handle from one C API cannot serve the other, so the open session
+    -- connection must be closed by the engine that opened it.
+    M.close_session()
+    query_module.use_engine(engine)
+  end
 
   -- Check if DuckDB is available
   local available, err = ffi_module.is_available()
