@@ -4,7 +4,7 @@
 
 - [x] 1.1 Add a second guarded `ffi.cdef` block in `lua/duckdb/ffi.lua` holding only the v2 opaque handle types and the `duckdb_v2_tokenize_sql` signature, copied verbatim from the v2.0.1 `duckdb_v2.h`. Verify that `require("duckdb.ffi")` loads without error against both 1.5.x and 2.0.1.
 - [x] 1.2 Add the `ffi.has_v2` probe (design D2). Add a test in `tests/plenary/ffi_cleanup_spec.lua` asserting `has_v2 == false` on 1.5 and `true` on 2.0. Verify that `tests/run_tests.sh` passes locally against the Homebrew 1.5.6 library.
-- [ ] 1.3 Convert `.github/workflows/tests.yml` to the `duckdb: ["1.5.4", "2.0.1"]` × OS matrix, downloading each version's official release asset on both Linux and macOS (D7). Read the 2.0.1 asset filenames from the release page. Verify that all four matrix cells pass on a pushed branch.
+- [x] 1.3 Convert `.github/workflows/tests.yml` to the `duckdb: ["1.5.4", "2.0.1"]` × OS matrix, downloading each version's official release asset on both Linux and macOS (D7). Read the 2.0.1 asset filenames from the release page. Verify that all four matrix cells pass on a pushed branch.
 - [x] 1.4 Add a test helper that skips a spec when `has_v2` is false. Verify that a sample skipped spec is reported as pending, not failed, in the 1.5 cells.
 
 ## 2. Phase 1: 2.0 compatibility on the v1 API

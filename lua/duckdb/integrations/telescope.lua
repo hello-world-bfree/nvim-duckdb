@@ -131,10 +131,10 @@ function M.buffers(opts)
             vim.ui.input({
               prompt = "Query: ",
               default = "SELECT * FROM buffer LIMIT 10",
-            }, function(query)
-              if query and query ~= "" then
+            }, function(sql)
+              if sql and sql ~= "" then
                 local duckdb_mod = require("duckdb")
-                duckdb_mod.query(query, { buffer = selection.value.bufnr })
+                duckdb_mod.query(sql, { buffer = selection.value.bufnr })
               end
             end)
           end

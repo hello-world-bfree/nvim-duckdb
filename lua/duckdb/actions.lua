@@ -251,23 +251,23 @@ function M.sort(bufnr)
 end
 
 ---Apply sort to query and execute
----@param query string
+---@param sql string
 ---@param column string
 ---@param direction string?
-function M._apply_sort(query, column, direction)
+function M._apply_sort(sql, column, direction)
   direction = direction or "ASC"
 
   local quoted_col = '"' .. column:gsub('"', '""') .. '"'
   local new_query
 
-  if query:lower():find("order%s+by") then
-    new_query = query:gsub("([Oo][Rr][Dd][Ee][Rr]%s+[Bb][Yy]%s+)[^;]+", "%1" .. quoted_col .. " " .. direction)
+  if sql:lower():find("order%s+by") then
+    new_query = sql:gsub("([Oo][Rr][Dd][Ee][Rr]%s+[Bb][Yy]%s+)[^;]+", "%1" .. quoted_col .. " " .. direction)
   else
-    local limit_match = query:lower():find("limit")
+    local limit_match = sql:lower():find("limit")
     if limit_match then
-      new_query = query:sub(1, limit_match - 1) .. " ORDER BY " .. quoted_col .. " " .. direction .. " " .. query:sub(limit_match)
+      new_query = sql:sub(1, limit_match - 1) .. " ORDER BY " .. quoted_col .. " " .. direction .. " " .. sql:sub(limit_match)
     else
-      new_query = query .. " ORDER BY " .. quoted_col .. " " .. direction
+      new_query = sql .. " ORDER BY " .. quoted_col .. " " .. direction
     end
   end
 
