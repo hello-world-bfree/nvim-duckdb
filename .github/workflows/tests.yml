@@ -64,7 +64,12 @@ jobs:
           nvim --headless -u NONE -l /dev/stdin <<'EOF'
           vim.opt.rtp:append('.')
           local f = require('duckdb.ffi')
-          assert(f.lib, 'libduckdb not found')
+          if not f.lib then
+            for _, name in ipairs({ 'libduckdb.so', 'libduckdb.dylib', '/usr/local/lib/libduckdb.dylib' }) do
+              print(name, select(2, pcall(require('ffi').load, name)))
+            end
+            error('libduckdb not found')
+          end
           local v = require('ffi').string(f.C.duckdb_library_version())
           print(('DuckDB %s, has_v2=%s'):format(v, tostring(f.has_v2)))
           assert(v:find('${{ matrix.duckdb }}', 1, true), 'expected ${{ matrix.duckdb }}, loaded ' .. v)

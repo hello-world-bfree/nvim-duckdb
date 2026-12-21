@@ -417,6 +417,11 @@ local function try_load_library()
     'libduckdb.dylib',   -- macOS
     'duckdb.dll',        -- Windows
     'duckdb',            -- Generic
+    -- dlopen of a bare name skips these on some macOS setups (and DYLD_* is
+    -- stripped whenever a SIP-protected shell sits between the user and nvim),
+    -- so name the usual install locations explicitly.
+    '/opt/homebrew/lib/libduckdb.dylib',
+    '/usr/local/lib/libduckdb.dylib',
   }
 
   for _, name in ipairs(lib_names) do
