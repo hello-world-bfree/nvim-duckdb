@@ -407,6 +407,156 @@ if not pcall(ffi.typeof, 'duckdb_v2_connection_handle') then
                                                   DUCKDB_V2_TOKEN_TYPE *out_type, idx_t *out_start,
                                                   idx_t *out_length, duckdb_v2_error_info_handle *err);
     DUCKDB_V2_ERROR duckdb_v2_token_iterator_destroy(duckdb_v2_token_iterator_handle *iterator);
+
+    // Execution engine (query_v2.lua). Enums padded to 32 bits by a 0x7FFFFFFF
+    // member are declared as int32_t, like DUCKDB_V2_ERROR.
+    typedef int32_t DUCKDB_V2_LOGICAL_TYPE_ID;
+    typedef int32_t DUCKDB_V2_STATEMENT_TYPE;
+    typedef int32_t DUCKDB_V2_RESULT_TYPE;
+    typedef int32_t DUCKDB_V2_RESULT_STEP_STATUS;
+    typedef uint32_t duckdb_v2_sel_t;
+    typedef duckdb_v2_str duckdb_v2_identifier_t;
+
+    typedef struct _duckdb_v2_logical_type { void *internal_ptr; } * duckdb_v2_logical_type_handle;
+    typedef struct _duckdb_v2_value { void *internal_ptr; } * duckdb_v2_value_handle;
+    typedef struct _duckdb_v2_result { void *internal_ptr; } * duckdb_v2_result_handle;
+    typedef struct _duckdb_v2_data_chunk { void *internal_ptr; } * duckdb_v2_data_chunk_handle;
+    typedef struct _duckdb_v2_vector { void *internal_ptr; } * duckdb_v2_vector_handle;
+    typedef struct _duckdb_v2_attach_options { void *internal_ptr; } * duckdb_v2_attach_options_handle;
+    typedef struct _duckdb_v2_schema { void *internal_ptr; } * duckdb_v2_schema_handle;
+    typedef struct _duckdb_v2_sql_statement { void *internal_ptr; } * duckdb_v2_sql_statement_handle;
+    typedef struct _duckdb_v2_statement_iterator { void *internal_ptr; } * duckdb_v2_statement_iterator_handle;
+
+    typedef struct duckdb_v2_bytes {
+      union {
+        struct {
+          uint32_t length;
+          char prefix[4];
+          char *ptr;
+        } pointer;
+        struct {
+          uint32_t length;
+          char inlined[12];
+        } inlined;
+      } value;
+    } duckdb_v2_bytes;
+
+    typedef struct duckdb_v2_vector_view {
+      const void *data;
+      const uint64_t *validity;
+      const duckdb_v2_sel_t *sel;
+      idx_t count;
+    } duckdb_v2_vector_view;
+
+    typedef struct duckdb_v2_list_entry {
+      idx_t offset;
+      idx_t length;
+    } duckdb_v2_list_entry;
+
+    typedef struct duckdb_v2_hugeint_t {
+      uint64_t lower;
+      int64_t upper;
+    } duckdb_v2_hugeint_t;
+
+    typedef struct duckdb_v2_uhugeint_t {
+      uint64_t lower;
+      uint64_t upper;
+    } duckdb_v2_uhugeint_t;
+
+    typedef struct duckdb_v2_interval_t {
+      int32_t months;
+      int32_t days;
+      int64_t micros;
+    } duckdb_v2_interval_t;
+
+    // instance
+    DUCKDB_V2_ERROR duckdb_v2_instance_attach(duckdb_v2_instance_handle instance,
+                                              const duckdb_v2_identifier_t *name, const duckdb_v2_str *path,
+                                              duckdb_v2_attach_options_handle options, bool make_default,
+                                              duckdb_v2_error_info_handle *err);
+
+    // statements
+    DUCKDB_V2_ERROR duckdb_v2_parse_sql(duckdb_v2_connection_handle conn, const char *sql,
+                                        bool apply_invalidation_policy,
+                                        duckdb_v2_statement_iterator_handle *out_iterator,
+                                        duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_statement_iterator_next(duckdb_v2_statement_iterator_handle iterator,
+                                                      duckdb_v2_sql_statement_handle *out_statement,
+                                                      duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_statement_iterator_destroy(duckdb_v2_statement_iterator_handle *iterator);
+    DUCKDB_V2_ERROR duckdb_v2_sql_statement_destroy(duckdb_v2_sql_statement_handle *statement);
+    DUCKDB_V2_ERROR duckdb_v2_statement_execute(duckdb_v2_connection_handle conn,
+                                                duckdb_v2_sql_statement_handle statement,
+                                                const duckdb_v2_identifier_t *parameter_names,
+                                                const duckdb_v2_value_handle *parameter_values,
+                                                idx_t parameter_count, duckdb_v2_result_handle *out_result,
+                                                duckdb_v2_error_info_handle *err);
+
+    // results
+    DUCKDB_V2_ERROR duckdb_v2_result_destroy(duckdb_v2_result_handle *result);
+    DUCKDB_V2_ERROR duckdb_v2_result_step(duckdb_v2_result_handle result,
+                                          duckdb_v2_data_chunk_handle *out_chunk,
+                                          DUCKDB_V2_RESULT_STEP_STATUS *out_status,
+                                          duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_result_fetch_chunk(duckdb_v2_result_handle result,
+                                                 duckdb_v2_data_chunk_handle *out_chunk,
+                                                 duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_result_drain(duckdb_v2_result_handle result, idx_t *out_rows_changed,
+                                           duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_result_get_result_type(duckdb_v2_result_handle result,
+                                                     DUCKDB_V2_RESULT_TYPE *out_type,
+                                                     duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_result_get_statement_type(duckdb_v2_result_handle result,
+                                                        DUCKDB_V2_STATEMENT_TYPE *out_type,
+                                                        duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_result_get_schema(duckdb_v2_result_handle result,
+                                                duckdb_v2_schema_handle *out_schema,
+                                                duckdb_v2_error_info_handle *err);
+
+    // schema
+    DUCKDB_V2_ERROR duckdb_v2_schema_get_count(duckdb_v2_schema_handle schema, idx_t *out_count,
+                                               duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_schema_get_field(duckdb_v2_schema_handle schema, idx_t index,
+                                               duckdb_v2_identifier_t *out_name,
+                                               duckdb_v2_logical_type_handle *out_type,
+                                               duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_schema_destroy(duckdb_v2_schema_handle *schema);
+
+    // data chunks and vectors
+    DUCKDB_V2_ERROR duckdb_v2_data_chunk_destroy(duckdb_v2_data_chunk_handle *chunk);
+    DUCKDB_V2_ERROR duckdb_v2_data_chunk_get_size(duckdb_v2_data_chunk_handle chunk, idx_t *out_size,
+                                                  duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_data_chunk_get_vector(duckdb_v2_data_chunk_handle chunk, idx_t index,
+                                                    duckdb_v2_vector_handle *out_vector,
+                                                    duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_vector_get_view(duckdb_v2_vector_handle vector, duckdb_v2_vector_view *out_view,
+                                              duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_vector_flatten(duckdb_v2_vector_handle vector, duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_vector_get_child(duckdb_v2_vector_handle vector, idx_t index,
+                                               duckdb_v2_vector_handle *out_child,
+                                               duckdb_v2_error_info_handle *err);
+
+    // logical types and values
+    DUCKDB_V2_ERROR duckdb_v2_logical_type_destroy(duckdb_v2_logical_type_handle *type);
+    DUCKDB_V2_ERROR duckdb_v2_logical_type_get_id(duckdb_v2_logical_type_handle type,
+                                                  DUCKDB_V2_LOGICAL_TYPE_ID *out_id,
+                                                  duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_logical_type_get_param_count(duckdb_v2_logical_type_handle type,
+                                                           idx_t *out_count, duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_logical_type_get_param(duckdb_v2_logical_type_handle type, idx_t index,
+                                                     duckdb_v2_identifier_t *out_name,
+                                                     duckdb_v2_value_handle *out_value,
+                                                     duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_value_destroy(duckdb_v2_value_handle *value);
+    DUCKDB_V2_ERROR duckdb_v2_value_get_type(duckdb_v2_value_handle value,
+                                             duckdb_v2_logical_type_handle *out_type,
+                                             duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_value_get_varchar(duckdb_v2_value_handle value, duckdb_v2_str *out,
+                                                duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_value_get_utinyint(duckdb_v2_value_handle value, uint8_t *out,
+                                                 duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_value_get_bigint(duckdb_v2_value_handle value, int64_t *out,
+                                               duckdb_v2_error_info_handle *err);
   ]]
 end
 
@@ -450,6 +600,59 @@ M.v2_error = {
   API = 1,
   INPUT_INVALID = 2001,
   RESOURCE_IN_USE = 3001,
+  DATABASE_TRANSACTION = 6002,
+  RUNTIME_INTERRUPT = 8003,
+}
+
+---v1 `error_type_names` category for each DUCKDB_V2_ERROR code, so both engines
+---prefix error messages with the same "[CATEGORY]". A code absent here gets no
+---prefix, as v1 does for INVALID.
+M.v2_error_category = {
+  [1001] = "IO", [1002] = "IO", [1003] = "IO", [1004] = "IO",
+  [1005] = "NETWORK", [1006] = "HTTP",
+  [2001] = "INVALID_INPUT", [2002] = "INVALID_INPUT", [2003] = "OUT_OF_RANGE", [2004] = "OBJECT_SIZE",
+  [3001] = "RESOURCE_IN_USE", [3002] = "OUT_OF_MEMORY", [3003] = "CONNECTION", [3004] = "DEPENDENCY",
+  [3005] = "MISSING_EXTENSION", [3006] = "AUTOLOAD",
+  [4001] = "CONVERSION", [4002] = "UNKNOWN_TYPE", [4003] = "INVALID_TYPE", [4004] = "MISMATCH_TYPE",
+  [4005] = "DECIMAL", [4006] = "DIVIDE_BY_ZERO",
+  [5001] = "PARSER", [5002] = "SYNTAX", [5003] = "BINDER", [5004] = "PLANNER", [5005] = "OPTIMIZER",
+  [5006] = "EXPRESSION", [5007] = "EXECUTOR", [5008] = "SCHEDULER", [5009] = "NOT_IMPLEMENTED",
+  [5010] = "PARAMETER_NOT_RESOLVED", [5011] = "PARAMETER_NOT_ALLOWED",
+  [6001] = "CATALOG", [6002] = "TRANSACTION", [6003] = "CONSTRAINT", [6004] = "INDEX",
+  [6005] = "SEQUENCE", [6006] = "STAT", [6007] = "SERIALIZATION",
+  [7001] = "SETTINGS", [7002] = "INVALID_CONFIGURATION", [7003] = "PERMISSION",
+  [8001] = "INTERNAL", [8002] = "FATAL", [8003] = "INTERRUPT", [8004] = "NULL_POINTER",
+}
+
+---v1 `types` id for each DUCKDB_V2_LOGICAL_TYPE_ID, so v2 results report the
+---column type ids v1 does. Ids missing here (UNION, BIT, BIGNUM, GEOMETRY, ...)
+---render as a type-name placeholder in both engines.
+M.v2_type_to_v1 = {
+  [1] = 36, -- SQLNULL
+  [10] = 1, [11] = 2, [12] = 3, [13] = 4, [14] = 5, -- BOOLEAN .. BIGINT
+  [15] = 13, [16] = 14, -- DATE, TIME
+  [17] = 20, [18] = 21, [19] = 12, [20] = 22, -- TIMESTAMP_S, _MS, TIMESTAMP, _NS
+  [21] = 19, [22] = 10, [23] = 11, -- DECIMAL, FLOAT, DOUBLE
+  [25] = 17, [26] = 18, [27] = 15, -- VARCHAR, BLOB, INTERVAL
+  [28] = 6, [29] = 7, [30] = 8, [31] = 9, -- UTINYINT .. UBIGINT
+  [32] = 31, [33] = 42, [34] = 30, [35] = 39, -- TIMESTAMP_TZ, TIMESTAMP_TZ_NS, TIME_TZ, TIME_NS
+  [36] = 29, [39] = 35, [49] = 32, [50] = 16, [54] = 27, [60] = 40, -- BIT, BIGNUM, UHUGEINT, HUGEINT, UUID, GEOMETRY
+  [100] = 25, [101] = 24, [102] = 26, [104] = 23, [107] = 28, [108] = 33, -- STRUCT, LIST, MAP, ENUM, UNION, ARRAY
+}
+
+---DUCKDB_V2_RESULT_TYPE values (duckdb_v2.h, v2.0.1)
+M.v2_result_type = { QUERY_RESULT = 0, CHANGED_ROWS = 1, NOTHING = 2 }
+
+---DUCKDB_V2_RESULT_STEP_STATUS values (duckdb_v2.h, v2.0.1)
+M.v2_step_status = { WAITING = 0, CHUNK = 1, FINISHED = 2, CANCELLED = 3 }
+
+---v1 `duckdb_statement_type` for each DUCKDB_V2_STATEMENT_TYPE that differs.
+---The two enums agree from DROP (15) through MERGE_INTO (30) and on 0-3 and 5-6;
+---v2 moved CREATE, EXPLAIN and everything from EXECUTE to CREATE_FUNC.
+M.v2_statement_type_to_v1 = {
+  [4] = 7, -- CREATE
+  [7] = 8, [8] = 9, [9] = 10, [10] = 11, [11] = 12, [12] = 13, [13] = 14, -- EXECUTE .. CREATE_FUNC
+  [14] = 4, -- EXPLAIN
 }
 
 ---Check if DuckDB library is available

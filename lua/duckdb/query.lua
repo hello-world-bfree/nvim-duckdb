@@ -200,7 +200,8 @@ local function format_interval(interval)
     table.insert(parts, string.format("%d days", interval.days))
   end
   if interval.micros ~= 0 then
-    local total_seconds = math.floor(interval.micros / 1000000)
+    -- micros is int64 cdata, which math.floor rejects.
+    local total_seconds = math.floor(tonumber(interval.micros) / 1000000)
     local hours = math.floor(total_seconds / 3600)
     local minutes = math.floor((total_seconds % 3600) / 60)
     local seconds = total_seconds % 60
@@ -524,6 +525,19 @@ local function render_value(value)
 end
 
 M._render_value = render_value
+
+-- Shared with query_v2.lua so both engines format values identically. A table,
+-- not functions on M, so use_engine neither snapshots nor swaps it.
+M._format = {
+  timestamp = format_timestamp,
+  timestamp_scaled = format_timestamp_scaled,
+  date = format_date,
+  time = format_time,
+  interval = format_interval,
+  hugeint = format_hugeint,
+  u128_to_decimal = u128_to_decimal,
+  apply_decimal_scale = apply_decimal_scale,
+}
 
 -- ============================================================================
 -- Connection Management
