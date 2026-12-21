@@ -7,6 +7,7 @@ local plugin_dir = vim.fn.fnamemodify(vim.fn.resolve(vim.fn.expand('<sfile>:p'))
 -- Add plugin to runtimepath
 vim.opt.runtimepath:append(plugin_dir)
 vim.opt.runtimepath:append(plenary_dir)
+package.path = plugin_dir .. '/tests/?.lua;' .. package.path
 
 -- Load plenary if available (for advanced tests)
 local ok, _ = pcall(require, 'plenary')

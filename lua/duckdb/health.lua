@@ -109,6 +109,26 @@ local function check_duckdb_connection()
   return true
 end
 
+-- Features that need C API v2 (libduckdb >= 2.0). Keep in step with every
+-- `has_v2` branch in the plugin, so the warning names what is actually off.
+local V2_FEATURES = {
+  'token-aware statement detection in the scratch buffer (falls back to lines ending in ";")',
+  'engine = "v2": non-blocking execution, cancellation, progress (falls back to engine = "v1")',
+}
+
+local function check_c_api_v2()
+  local duckdb_ffi = require('duckdb.ffi')
+  if duckdb_ffi.has_v2 then
+    health.ok('DuckDB C API v2 available')
+    return
+  end
+  local advice = { 'Needs DuckDB 2.0 or later. These features are off:' }
+  for _, feature in ipairs(V2_FEATURES) do
+    advice[#advice + 1] = feature
+  end
+  health.warn('DuckDB C API v2 not available', advice)
+end
+
 function M.check()
   health.start('DuckDB Plugin Health Check')
 
@@ -138,6 +158,9 @@ function M.check()
   if has_luajit and has_ffi and has_duckdb and conn_ok then
     health.ok('DuckDB plugin is ready')
   end
+
+  health.start('DuckDB C API v2')
+  check_c_api_v2()
 end
 
 return M

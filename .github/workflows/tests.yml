@@ -8,12 +8,16 @@ on:
 
 jobs:
   test:
-    name: Run Tests
+    name: Run Tests (${{ matrix.os }}, DuckDB ${{ matrix.duckdb }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+        # 1.5 is the LTS line (supported until March 2027); drop it in the first
+        # release after that. 2.0.1 is pinned because C API v2 is "unstable" and
+        # may change shape in 2.1 — add 2.1 as its own cell, deliberately.
+        duckdb: ["1.5.4", "2.0.1"]
 
     steps:
       - name: Checkout code
@@ -25,24 +29,51 @@ jobs:
           neovim: true
           version: stable
 
-      - name: Install DuckDB library (Linux)
-        if: runner.os == 'Linux'
+      # Both OSes download the release asset rather than using a package manager,
+      # which would install whatever version is newest. DuckDB 2.0 renamed the
+      # shared-library assets: 1.x ships libduckdb-<os>.zip, 2.x ships
+      # duckdb-shared-libs-<os>-<arch>.tar.gz.
+      - name: Install DuckDB ${{ matrix.duckdb }} library
+        env:
+          DUCKDB_VERSION: ${{ matrix.duckdb }}
         run: |
-          # Download and install DuckDB C library (latest stable)
-          DUCKDB_VERSION="1.5.4"
-          wget -q "https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/libduckdb-linux-amd64.zip"
-          unzip -q libduckdb-linux-amd64.zip
-          sudo mv libduckdb.so /usr/local/lib/
-          sudo ldconfig
+          set -euo pipefail
+          base="https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            lib=libduckdb.so
+            v1_asset=libduckdb-linux-amd64.zip
+            v2_asset=duckdb-shared-libs-linux-amd64.tar.gz
+          else
+            lib=libduckdb.dylib
+            v1_asset=libduckdb-osx-universal.zip
+            v2_asset=duckdb-shared-libs-osx-arm64.tar.gz
+          fi
 
-          # Verify installation
-          ldconfig -p | grep duckdb || echo "DuckDB library installed to /usr/local/lib"
+          mkdir duckdb-dl && cd duckdb-dl
+          case "$DUCKDB_VERSION" in
+            1.*) curl -fsSL -o asset.zip "$base/$v1_asset" && unzip -q asset.zip ;;
+            *)   curl -fsSL "$base/$v2_asset" | tar xz ;;
+          esac
 
-      - name: Install DuckDB library (macOS)
-        if: runner.os == 'macOS'
+          sudo mkdir -p /usr/local/lib
+          sudo mv "$lib" /usr/local/lib/
+          if [ "$RUNNER_OS" = "Linux" ]; then sudo ldconfig; fi
+
+      - name: Verify loaded DuckDB version
         run: |
-          # Install DuckDB via Homebrew
-          brew install duckdb
+          nvim --headless -u NONE -l /dev/stdin <<'EOF'
+          vim.opt.rtp:append('.')
+          local f = require('duckdb.ffi')
+          if not f.lib then
+            for _, name in ipairs({ 'libduckdb.so', 'libduckdb.dylib', '/usr/local/lib/libduckdb.dylib' }) do
+              print(name, select(2, pcall(require('ffi').load, name)))
+            end
+            error('libduckdb not found')
+          end
+          local v = require('ffi').string(f.C.duckdb_library_version())
+          print(('DuckDB %s, has_v2=%s'):format(v, tostring(f.has_v2)))
+          assert(v:find('${{ matrix.duckdb }}', 1, true), 'expected ${{ matrix.duckdb }}, loaded ' .. v)
+          EOF
 
       - name: Install plenary.nvim
         run: |
