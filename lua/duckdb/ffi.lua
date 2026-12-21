@@ -57,6 +57,7 @@ if not pcall(ffi.typeof, 'duckdb_database') then
       DUCKDB_TYPE_TIME_NS = 39,
       DUCKDB_TYPE_GEOMETRY = 40,
       DUCKDB_TYPE_VARIANT = 41,
+      DUCKDB_TYPE_TIMESTAMP_TZ_NS = 42,
     } duckdb_type;
 
     typedef enum {
@@ -94,6 +95,9 @@ if not pcall(ffi.typeof, 'duckdb_database') then
       DUCKDB_STATEMENT_TYPE_ATTACH = 25,
       DUCKDB_STATEMENT_TYPE_DETACH = 26,
       DUCKDB_STATEMENT_TYPE_MULTI = 27,
+      DUCKDB_STATEMENT_TYPE_COPY_DATABASE = 28,
+      DUCKDB_STATEMENT_TYPE_UPDATE_EXTENSIONS = 29,
+      DUCKDB_STATEMENT_TYPE_MERGE_INTO = 30,
     } duckdb_statement_type;
 
     // Error category enumeration (as of v1.5.4)
@@ -140,7 +144,9 @@ if not pcall(ffi.typeof, 'duckdb_database') then
       DUCKDB_ERROR_MISSING_EXTENSION = 39,
       DUCKDB_ERROR_AUTOLOAD = 40,
       DUCKDB_ERROR_SEQUENCE = 41,
-      DUCKDB_INVALID_CONFIGURATION = 42
+      DUCKDB_INVALID_CONFIGURATION = 42,
+      DUCKDB_ERROR_DATA_CORRUPTION = 43,
+      DUCKDB_ERROR_RESOURCE_IN_USE = 44
     } duckdb_error_type;
 
     // Opaque handle types (modern API uses void*)
@@ -339,6 +345,71 @@ if not pcall(ffi.typeof, 'duckdb_database') then
   ]]
 end
 
+-- C API v2 declarations, copied from duckdb_v2.h at v2.0.1. Declaring them is
+-- harmless against a 1.5 library: LuaJIT resolves a symbol only when it is
+-- first indexed, so nothing here is looked up until `M.has_v2` says it exists.
+-- Only the functions the plugin calls are declared. The header marks them
+-- "unstable" (they may change shape in 2.1); recheck these signatures against
+-- the header before raising the supported 2.x version.
+if not pcall(ffi.typeof, 'duckdb_v2_connection_handle') then
+  ffi.cdef[[
+    // DUCKDB_V2_ERROR is an enum padded to 32 bits by its 0x7FFFFFFF member.
+    // Values the plugin compares against are in M.v2_error.
+    typedef int32_t DUCKDB_V2_ERROR;
+
+    typedef enum DUCKDB_V2_TOKEN_TYPE {
+      DUCKDB_V2_TOKEN_TYPE_INVALID = 0,
+      DUCKDB_V2_TOKEN_TYPE_KEYWORD = 1,
+      DUCKDB_V2_TOKEN_TYPE_IDENTIFIER = 2,
+      DUCKDB_V2_TOKEN_TYPE_STRING_LITERAL = 3,
+      DUCKDB_V2_TOKEN_TYPE_NUMBER_LITERAL = 4,
+      DUCKDB_V2_TOKEN_TYPE_OPERATOR = 5,
+      DUCKDB_V2_TOKEN_TYPE_COMMENT = 6,
+      DUCKDB_V2_TOKEN_TYPE_TERMINATOR = 7,
+      DUCKDB_V2_TOKEN_TYPE_END_OF_INPUT = 8,
+      DUCKDB_V2_TOKEN_TYPE_MAX_ENUM = 0x7FFFFFFF,
+    } DUCKDB_V2_TOKEN_TYPE;
+
+    typedef struct duckdb_v2_str {
+      const char *ptr;
+      idx_t len;
+    } duckdb_v2_str;
+
+    typedef struct _duckdb_v2_environment { void *internal_ptr; } * duckdb_v2_environment_handle;
+    typedef struct _duckdb_v2_instance { void *internal_ptr; } * duckdb_v2_instance_handle;
+    typedef struct _duckdb_v2_connection { void *internal_ptr; } * duckdb_v2_connection_handle;
+    typedef struct _duckdb_v2_error_info { void *internal_ptr; } * duckdb_v2_error_info_handle;
+    typedef struct _duckdb_v2_token_iterator { void *internal_ptr; } * duckdb_v2_token_iterator_handle;
+
+    // errors
+    DUCKDB_V2_ERROR duckdb_v2_error_info_get_code(duckdb_v2_error_info_handle info, DUCKDB_V2_ERROR *out_code);
+    DUCKDB_V2_ERROR duckdb_v2_error_info_get_text(duckdb_v2_error_info_handle info, duckdb_v2_str *out_text);
+    DUCKDB_V2_ERROR duckdb_v2_error_info_destroy(duckdb_v2_error_info_handle *info);
+
+    // environment / instance / connection
+    DUCKDB_V2_ERROR duckdb_v2_environment_create(duckdb_v2_environment_handle *out_env,
+                                                 duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_environment_destroy(duckdb_v2_environment_handle *env);
+    DUCKDB_V2_ERROR duckdb_v2_instance_create(duckdb_v2_environment_handle env,
+                                              duckdb_v2_instance_handle *out_instance,
+                                              duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_instance_destroy(duckdb_v2_instance_handle *instance);
+    DUCKDB_V2_ERROR duckdb_v2_connection_create(duckdb_v2_instance_handle instance,
+                                                duckdb_v2_connection_handle *out_conn,
+                                                duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_connection_destroy(duckdb_v2_connection_handle *conn);
+
+    // tokenizer
+    DUCKDB_V2_ERROR duckdb_v2_tokenize_sql(duckdb_v2_connection_handle conn, const duckdb_v2_str *sql,
+                                           duckdb_v2_token_iterator_handle *out_iterator,
+                                           duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_token_iterator_next(duckdb_v2_token_iterator_handle iterator,
+                                                  DUCKDB_V2_TOKEN_TYPE *out_type, idx_t *out_start,
+                                                  idx_t *out_length, duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_token_iterator_destroy(duckdb_v2_token_iterator_handle *iterator);
+  ]]
+end
+
 -- Try to load DuckDB library
 local function try_load_library()
   local lib_names = {
@@ -360,6 +431,21 @@ end
 
 M.lib = try_load_library()
 M.C = M.lib
+
+-- C API v2 ships as one unit in libduckdb >= 2.0, so one sentinel symbol stands
+-- for all of it. Probing by symbol rather than by version string keeps working
+-- for dev builds whose version strings carry suffixes.
+M.has_v2 = M.lib ~= nil and pcall(function()
+  return M.lib.duckdb_v2_tokenize_sql
+end)
+
+---DUCKDB_V2_ERROR values the plugin compares against (duckdb_v2.h, v2.0.1)
+M.v2_error = {
+  NONE = 0,
+  API = 1,
+  INPUT_INVALID = 2001,
+  RESOURCE_IN_USE = 3001,
+}
 
 ---Check if DuckDB library is available
 ---@return boolean available
@@ -415,6 +501,7 @@ M.type_names = {
   [39] = "TIME_NS",
   [40] = "GEOMETRY",
   [41] = "VARIANT",
+  [42] = "TIMESTAMP_TZ_NS",
 }
 
 ---Type constants for cleaner code
@@ -461,6 +548,7 @@ M.types = {
   TIME_NS = 39,
   GEOMETRY = 40,
   VARIANT = 41,
+  TIMESTAMP_TZ_NS = 42,
 }
 
 ---Error category names indexed by duckdb_error_type enum value (as of v1.5.4)
@@ -508,6 +596,8 @@ M.error_type_names = {
   [40] = "AUTOLOAD",
   [41] = "SEQUENCE",
   [42] = "INVALID_CONFIGURATION",
+  [43] = "DATA_CORRUPTION",
+  [44] = "RESOURCE_IN_USE",
 }
 
 ---Statement type enum values (subset commonly surfaced in results)

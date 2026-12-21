@@ -345,3 +345,21 @@ describe('DuckDB FFI Cleanup', function()
     end)
   end)
 end)
+
+describe('DuckDB C API v2 detection', function()
+  local helpers = require('helpers')
+  local duckdb_ffi = require('duckdb.ffi')
+
+  it('reports has_v2 only for libduckdb 2.0 and later', function()
+    local major = helpers.duckdb_version()
+    if not major then
+      assert.is_false(duckdb_ffi.has_v2)
+      return
+    end
+    assert.equals(major >= 2, duckdb_ffi.has_v2)
+  end)
+
+  helpers.it_v2('resolves the v2 tokenizer entry point', function()
+    assert.is_not_nil(duckdb_ffi.C.duckdb_v2_tokenize_sql)
+  end)
+end)

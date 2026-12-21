@@ -71,6 +71,17 @@ function M.session_connection()
   return session_conn
 end
 
+---Call after a statement on the session connection fails. If the failure left an
+---explicit transaction aborted, roll it back so later session queries work, and
+---tell the user: the rollback discards the transaction's earlier statements.
+---@param conn DuckDBConnection
+function M.recover_session(conn)
+  if query_module.recover_aborted_transaction(conn) then
+    vim.notify("[DuckDB] The session transaction was aborted by the error and has been rolled back",
+      vim.log.levels.WARN)
+  end
+end
+
 ---Close the session connection if open (called on VimLeave).
 function M.close_session()
   if session_conn and not session_conn._closed then
@@ -426,6 +437,9 @@ function M.query_script_async(script, opts)
     if not result then
       local where = info and string.format(" (statement %d)", info.executed + 1) or ""
       vim.notify(string.format("[DuckDB] Script failed%s: %s", where, query_err), vim.log.levels.ERROR)
+      if use_session then
+        M.recover_session(conn)
+      end
       return
     end
     if info and info.statement_count > 1 then
@@ -534,6 +548,12 @@ function M.import_lines_async(lines, opts)
       query_module.close_connection(conn)
     end
   end
+  local function release_after_error()
+    if use_session then
+      M.recover_session(conn)
+    end
+    release()
+  end
 
   -- Build CREATE OR REPLACE TABLE with one VARCHAR column per header field.
   -- OR REPLACE lets a re-import overwrite an existing session table cleanly.
@@ -546,15 +566,15 @@ function M.import_lines_async(lines, opts)
 
   local _, create_err = query_module.execute_query(conn, create_sql)
   if create_err then
-    release()
     vim.notify(string.format("[DuckDB] Failed to create table: %s", create_err), vim.log.levels.ERROR)
+    release_after_error()
     return
   end
 
   local appended, append_err = query_module.append_rows(conn, table_name, rows)
   if not appended then
-    release()
     vim.notify(string.format("[DuckDB] Import failed: %s", append_err), vim.log.levels.ERROR)
+    release_after_error()
     return
   end
 
@@ -605,6 +625,7 @@ function M.query_session_async(query, opts)
   end, function(result, query_err, execution_time_ms)
     if not result then
       vim.notify(string.format("[DuckDB] Query failed: %s", query_err), vim.log.levels.ERROR)
+      M.recover_session(conn)
       return
     end
     display_result(result, query, execution_time_ms, opts)

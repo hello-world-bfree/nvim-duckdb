@@ -239,6 +239,22 @@ vim.g.duckdb_no_default_keymaps = 1
 
 Complete reference for commands, keymaps, configuration, and API.
 
+### Supported DuckDB versions
+
+| libduckdb | Status |
+|-----------|--------|
+| 2.0.x | Supported. All features. |
+| 1.5.x | Supported until the 1.5 LTS ends in March 2027. Support is removed in the first plugin release after that. Features that need C API v2 are off; `:checkhealth duckdb` lists them. |
+| < 1.5 | Not supported. |
+
+The plugin detects the C API v2 at load time, so the same install works on
+either version.
+
+> **Downgrading loses the session database.** DuckDB 2.0 writes database files
+> in storage format v69, which DuckDB 1.x cannot open. Once a 2.0 library has
+> written the session database (`session_path`), a 1.5 library cannot read it.
+> Export what you need before downgrading, or run `:DuckDBSessionReset`.
+
 ### Commands
 
 | Command | Description |
@@ -306,6 +322,13 @@ Complete reference for commands, keymaps, configuration, and API.
 | `<CR>` | Execute statement at cursor |
 | `<C-CR>` | Execute statement at cursor |
 | `<leader>r` | Run whole buffer (all statements) |
+
+"Statement at cursor" is the text between `;` terminators or blank lines. With
+DuckDB 2.0 the plugin finds these boundaries with DuckDB's own SQL tokenizer, so
+a `;` or blank line inside a string literal, quoted identifier or comment does
+not end the statement, and with several statements on one line the cursor
+column picks one. With DuckDB 1.5 it scans for lines that end in `;`, so those
+cases split wrongly.
 
 ### Configuration
 
@@ -430,6 +453,12 @@ duckdb.query_script_async('CREATE TABLE t AS SELECT 1', { target = 'session' })
 duckdb.session_info()
 duckdb.session_reset()
 ```
+
+If a statement fails inside an explicit transaction (`BEGIN` … `COMMIT`) and the
+error aborts that transaction, the plugin rolls the transaction back and warns
+you, so the next session query runs normally. The rollback discards everything
+the transaction did before the error. DuckDB 2.0 aborts the transaction on any
+error; 1.5 aborts it only for some errors, such as constraint violations.
 
 #### Schema and Validation
 

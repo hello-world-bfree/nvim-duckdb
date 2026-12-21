@@ -66,6 +66,29 @@ local function format_timestamp(micros)
   return os.date("!%Y-%m-%d %H:%M:%S", seconds) .. string.format(".%06d", us)
 end
 
+---Format a raw int64 timestamp stored in a unit other than microseconds.
+---Integer division happens on int64 cdata: a nanosecond count since the epoch
+---exceeds 2^53, so converting it to a Lua number first would lose digits.
+---@param raw ffi.cdata* int64_t value
+---@param per_second integer units per second (1, 1000 or 1e9)
+---@return string
+local function format_timestamp_scaled(raw, per_second)
+  local div = ffi.cast("int64_t", per_second)
+  local seconds = raw / div
+  local frac = raw % div
+  if frac < 0 then
+    frac = frac + div
+    seconds = seconds - 1
+  end
+  local base = os.date("!%Y-%m-%d %H:%M:%S", tonumber(seconds))
+  if per_second == 1 then
+    return base
+  elseif per_second == 1000 then
+    return base .. string.format(".%03d", tonumber(frac))
+  end
+  return base .. string.format(".%09d", tonumber(frac))
+end
+
 ---Format date (days since epoch) to ISO string
 ---@param days number Days since 1970-01-01
 ---@return string
@@ -245,9 +268,17 @@ local function extract_vector_value(vector, col_type, row, validity, decimal_inf
   elseif col_type == T.VARCHAR or col_type == T.BLOB then
     local str_data = ffi.cast("duckdb_string_t*", data)
     return duckdb_ffi.extract_string(str_data + row)
-  elseif col_type == T.TIMESTAMP or col_type == T.TIMESTAMP_S or col_type == T.TIMESTAMP_MS or col_type == T.TIMESTAMP_NS or col_type == T.TIMESTAMP_TZ then
+  elseif col_type == T.TIMESTAMP or col_type == T.TIMESTAMP_TZ then
     local ts_data = ffi.cast("duckdb_timestamp*", data)
     return format_timestamp(tonumber(ts_data[row].micros))
+  elseif col_type == T.TIMESTAMP_S then
+    return format_timestamp_scaled(ffi.cast("int64_t*", data)[row], 1)
+  elseif col_type == T.TIMESTAMP_MS then
+    return format_timestamp_scaled(ffi.cast("int64_t*", data)[row], 1000)
+  elseif col_type == T.TIMESTAMP_NS or col_type == T.TIMESTAMP_TZ_NS then
+    -- TIMESTAMP_TZ_NS (2.0+) shares TIMESTAMP_NS storage: int64 nanoseconds
+    -- since the epoch, in UTC (duckdb.h v2.0.1).
+    return format_timestamp_scaled(ffi.cast("int64_t*", data)[row], 1000000000)
   elseif col_type == T.DATE then
     local date_data = ffi.cast("duckdb_date*", data)
     return format_date(tonumber(date_data[row].days))
@@ -715,6 +746,38 @@ local function check_connection(connection)
   end
   return nil
 end
+
+---Run one statement and report only success and the error category.
+---@param connection DuckDBConnection
+---@param sql string
+---@return boolean ok
+---@return integer? error_type duckdb_error_type when not ok
+local function run_probe(connection, sql)
+  local result = ffi.new("duckdb_result[1]")
+  local ok = C.duckdb_query(connection.conn[0], sql, result) == C.DuckDBSuccess
+  local err_type = not ok and tonumber(C.duckdb_result_error_type(result)) or nil
+  C.duckdb_destroy_result(result)
+  return ok, err_type
+end
+
+---After a failed statement, roll back the connection's explicit transaction if
+---the failure left it aborted. DuckDB 2.0 aborts the transaction on any error
+---(1.5 did so for some), after which every statement fails until ROLLBACK.
+---A bare ROLLBACK is not issued unconditionally because, with no transaction
+---open, it raises an error of its own.
+---@param connection DuckDBConnection
+---@return boolean rolled_back
+function M.recover_aborted_transaction(connection)
+  if check_connection(connection) then
+    return false
+  end
+  local ok, err_type = run_probe(connection, "SELECT 1")
+  if ok or err_type ~= C.DUCKDB_ERROR_TRANSACTION then
+    return false
+  end
+  return (run_probe(connection, "ROLLBACK"))
+end
+
 
 ---Execute a query and return results using modern data chunk API.
 ---Synchronous: blocks until the query completes. For long queries prefer
