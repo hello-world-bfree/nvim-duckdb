@@ -388,13 +388,22 @@ end
 -- Results
 -- ============================================================================
 
----Read schema, rows and counts from an executed result. Does not destroy it.
----@param result ffi.cdata* duckdb_v2_result_handle
----@return QueryResult? result
+---@class DuckDBV2Collector
+---@field columns string[]
+---@field descs table[] describe_type output per column
+---@field rows any[][]
+---@field rtype integer DUCKDB_V2_RESULT_TYPE
+---@field stype integer DUCKDB_V2_STATEMENT_TYPE
+
+---Read a result's metadata and start an empty row set. Chunks are added with
+---`add_chunk` and the QueryResult built with `finish_collector`, so the
+---blocking fetch loop and the stepping loop share one decoder. Types are
+---described here, once per result; readers are built per chunk.
+---@param result ffi.cdata* duckdb_v2_result_handle (borrowed)
+---@return DuckDBV2Collector? collector
 ---@return string? error
-local function collect_result(result)
+local function open_collector(result)
   local C = duckdb_ffi.C
-  local q = query_module()
   local err = ffi.new("duckdb_v2_error_info_handle[1]")
 
   local stype = ffi.new("DUCKDB_V2_STATEMENT_TYPE[1]")
@@ -416,12 +425,10 @@ local function collect_result(result)
   local ok, out = pcall(function()
     local count = ffi.new("idx_t[1]")
     C.duckdb_v2_schema_get_count(schema[0], count, nil)
-    local column_count = tonumber(count[0])
-
     local columns, descs = {}, {}
     local name = ffi.new("duckdb_v2_identifier_t[1]")
     local logical = ffi.new("duckdb_v2_logical_type_handle[1]")
-    for col = 0, column_count - 1 do
+    for col = 0, tonumber(count[0]) - 1 do
       local m = take_error(C.duckdb_v2_schema_get_field(schema[0], col, name, logical, err), err)
       if m then
         error(m, 0)
@@ -430,62 +437,12 @@ local function collect_result(result)
         or string.format("column_%d", col)
       descs[col + 1] = describe_type(logical[0])
     end
-
-    local rows = {}
-    local chunk = ffi.new("duckdb_v2_data_chunk_handle[1]")
-    local size = ffi.new("idx_t[1]")
-    local vector = ffi.new("duckdb_v2_vector_handle[1]")
-    while true do
-      local m = take_error(C.duckdb_v2_result_fetch_chunk(result, chunk, err), err)
-      if m then
-        error(m, 0)
-      end
-      if chunk[0] == nil then
-        break
-      end
-      local chunk_ok, chunk_err = pcall(function()
-        C.duckdb_v2_data_chunk_get_size(chunk[0], size, nil)
-        local readers = {}
-        for col = 0, column_count - 1 do
-          C.duckdb_v2_data_chunk_get_vector(chunk[0], col, vector, nil)
-          readers[col + 1] = make_reader(vector[0], descs[col + 1])
-        end
-        for row = 0, tonumber(size[0]) - 1 do
-          local row_data = {}
-          for col = 1, column_count do
-            local value = readers[col](row)
-            if value ~= nil and complex_types[descs[col].id] then
-              value = q._render_value(value)
-            end
-            -- Explicit nil check: `value or NULL` would turn `false` into NULL.
-            if value == nil then
-              value = q.NULL
-            end
-            row_data[col] = value
-          end
-          rows[#rows + 1] = row_data
-        end
-      end)
-      C.duckdb_v2_data_chunk_destroy(chunk)
-      if not chunk_ok then
-        error(chunk_err, 0)
-      end
-    end
-
-    -- v1's duckdb_rows_changed is the Count cell of a CHANGED_ROWS result, else 0.
-    local rows_changed = 0
-    if tonumber(rtype[0]) == duckdb_ffi.v2_result_type.CHANGED_ROWS and rows[1] then
-      rows_changed = tonumber(rows[1][1]) or 0
-    end
-
-    local st = tonumber(stype[0])
     return {
       columns = columns,
-      rows = rows,
-      row_count = #rows,
-      column_count = column_count,
-      rows_changed = rows_changed,
-      statement_type = duckdb_ffi.v2_statement_type_to_v1[st] or st,
+      descs = descs,
+      rows = {},
+      rtype = tonumber(rtype[0]),
+      stype = tonumber(stype[0]),
     }
   end)
 
@@ -494,6 +451,96 @@ local function collect_result(result)
     return nil, tostring(out)
   end
   return out
+end
+
+---Decode one chunk's rows onto the collector. The chunk stays the caller's.
+---@param collector DuckDBV2Collector
+---@param chunk ffi.cdata* duckdb_v2_data_chunk_handle (borrowed)
+---@return boolean ok
+---@return string? error
+local function add_chunk(collector, chunk)
+  local C = duckdb_ffi.C
+  local q = query_module()
+  local ok, err = pcall(function()
+    local size = ffi.new("idx_t[1]")
+    local vector = ffi.new("duckdb_v2_vector_handle[1]")
+    C.duckdb_v2_data_chunk_get_size(chunk, size, nil)
+    local descs, rows = collector.descs, collector.rows
+    local column_count = #descs
+    local readers = {}
+    for col = 0, column_count - 1 do
+      C.duckdb_v2_data_chunk_get_vector(chunk, col, vector, nil)
+      readers[col + 1] = make_reader(vector[0], descs[col + 1])
+    end
+    for row = 0, tonumber(size[0]) - 1 do
+      local row_data = {}
+      for col = 1, column_count do
+        local value = readers[col](row)
+        if value ~= nil and complex_types[descs[col].id] then
+          value = q._render_value(value)
+        end
+        -- Explicit nil check: `value or NULL` would turn `false` into NULL.
+        if value == nil then
+          value = q.NULL
+        end
+        row_data[col] = value
+      end
+      rows[#rows + 1] = row_data
+    end
+  end)
+  if not ok then
+    return false, tostring(err)
+  end
+  return true
+end
+
+---@param collector DuckDBV2Collector
+---@return QueryResult
+local function finish_collector(collector)
+  local rows = collector.rows
+  -- v1's duckdb_rows_changed is the Count cell of a CHANGED_ROWS result, else 0.
+  local rows_changed = 0
+  if collector.rtype == duckdb_ffi.v2_result_type.CHANGED_ROWS and rows[1] then
+    rows_changed = tonumber(rows[1][1]) or 0
+  end
+  return {
+    columns = collector.columns,
+    rows = rows,
+    row_count = #rows,
+    column_count = #collector.columns,
+    rows_changed = rows_changed,
+    statement_type = duckdb_ffi.v2_statement_type_to_v1[collector.stype] or collector.stype,
+  }
+end
+
+---Read schema, rows and counts from an executed result, blocking until the
+---stream ends. Does not destroy it.
+---@param result ffi.cdata* duckdb_v2_result_handle
+---@return QueryResult? result
+---@return string? error
+local function collect_result(result)
+  local C = duckdb_ffi.C
+  local collector, msg = open_collector(result)
+  if not collector then
+    return nil, msg
+  end
+  local err = ffi.new("duckdb_v2_error_info_handle[1]")
+  local chunk = ffi.new("duckdb_v2_data_chunk_handle[1]")
+  while true do
+    msg = take_error(C.duckdb_v2_result_fetch_chunk(result, chunk, err), err)
+    if msg then
+      return nil, msg
+    end
+    if chunk[0] == nil then
+      break
+    end
+    local ok, chunk_err = add_chunk(collector, chunk[0])
+    C.duckdb_v2_data_chunk_destroy(chunk)
+    if not ok then
+      return nil, chunk_err
+    end
+  end
+  return finish_collector(collector)
 end
 
 -- ============================================================================
@@ -676,6 +723,290 @@ function M.recover_aborted_transaction(connection)
     return false
   end
   return run_sql(connection, "ROLLBACK") ~= nil
+end
+
+-- ============================================================================
+-- Asynchronous execution
+-- ============================================================================
+
+---Interrupt the query running on this connection. A no-op when none is.
+---@param connection DuckDBConnection
+function M.interrupt(connection)
+  if connection.conn and not connection._closed then
+    duckdb_ffi.C.duckdb_v2_connection_interrupt(connection.conn[0], nil)
+  end
+end
+
+-- Upper bound on how long one timer tick keeps stepping while chunks keep
+-- arriving. A step that returns WAITING ends the tick at once instead.
+local STEP_BUDGET_NS = 4e6
+
+local uv = vim.uv or vim.loop
+
+---Parse `sql` into its only statement. Like v1's duckdb_prepare, the async
+---entry points refuse a script; execute_script_async runs those.
+---@param connection DuckDBConnection
+---@param sql string
+---@return ffi.cdata*? statement duckdb_v2_sql_statement_handle[1], owned by the caller
+---@return string? error
+local function parse_single(connection, sql)
+  local C = duckdb_ffi.C
+  local err = ffi.new("duckdb_v2_error_info_handle[1]")
+  local iterator = ffi.new("duckdb_v2_statement_iterator_handle[1]")
+  local msg = take_error(C.duckdb_v2_parse_sql(connection.conn[0], sql, true, iterator, err), err)
+  if msg then
+    return nil, msg
+  end
+  local first = ffi.new("duckdb_v2_sql_statement_handle[1]")
+  local second = ffi.new("duckdb_v2_sql_statement_handle[1]")
+  msg = take_error(C.duckdb_v2_statement_iterator_next(iterator[0], first, err), err)
+  if not msg and first[0] ~= nil then
+    msg = take_error(C.duckdb_v2_statement_iterator_next(iterator[0], second, err), err)
+  end
+  C.duckdb_v2_statement_iterator_destroy(iterator)
+
+  if not msg and first[0] == nil then
+    msg = "[INVALID_INPUT] No statement to prepare!"
+  elseif not msg and second[0] ~= nil then
+    msg = "[INVALID_INPUT] Cannot prepare multiple statements at once!"
+  end
+  if msg then
+    C.duckdb_v2_sql_statement_destroy(second)
+    C.duckdb_v2_sql_statement_destroy(first)
+    return nil, msg
+  end
+  return first
+end
+
+---Build one owned value per entry of `values`: VARCHAR for a value, a VARCHAR
+---NULL for nil or the NULL sentinel. v1 binds an untyped NULL, but the factory
+---refuses the SQLNULL type id; a VARCHAR NULL casts to any parameter type.
+---@param connection DuckDBConnection
+---@param values any[]
+---@param count integer
+---@return ffi.cdata*? handles duckdb_v2_value_handle[count]; free with destroy_values
+---@return string? error
+local function make_values(connection, values, count)
+  local C = duckdb_ffi.C
+  local err = ffi.new("duckdb_v2_error_info_handle[1]")
+  local factory = ffi.new("duckdb_v2_factory_handle[1]")
+  local msg = take_error(C.duckdb_v2_connection_get_factory(connection.conn[0], factory, err), err)
+  if msg then
+    return nil, msg
+  end
+
+  local handles = ffi.new("duckdb_v2_value_handle[?]", math.max(count, 1))
+  local null_type = ffi.new("duckdb_v2_logical_type_handle[1]")
+  local slot = ffi.new("duckdb_v2_value_handle[1]")
+  local str = ffi.new("duckdb_v2_str[1]")
+  local NULL = query_module().NULL
+  for i = 1, count do
+    local v = values[i]
+    if v == nil or v == NULL then
+      if null_type[0] == nil then
+        msg = take_error(C.duckdb_v2_factory_create_type_from_id(factory[0], 25, nil, nil, 0, null_type, err), err)
+      end
+      if not msg then
+        msg = take_error(C.duckdb_v2_value_create_null(factory[0], null_type[0], slot, err), err)
+      end
+    else
+      local s = tostring(v)
+      str[0].ptr, str[0].len = s, #s
+      msg = take_error(C.duckdb_v2_value_create_varchar(factory[0], str, slot, err), err)
+    end
+    if msg then
+      msg = string.format("Failed to bind parameter %d: %s", i, msg)
+      break
+    end
+    handles[i - 1] = slot[0]
+  end
+  C.duckdb_v2_logical_type_destroy(null_type)
+
+  if msg then
+    for i = 0, count - 1 do
+      if handles[i] ~= nil then
+        slot[0] = handles[i]
+        C.duckdb_v2_value_destroy(slot)
+      end
+    end
+    return nil, msg
+  end
+  return handles
+end
+
+local function destroy_values(handles, count)
+  local slot = ffi.new("duckdb_v2_value_handle[1]")
+  for i = 0, count - 1 do
+    slot[0] = handles[i]
+    duckdb_ffi.C.duckdb_v2_value_destroy(slot)
+  end
+end
+
+---Execute `statement` and step its result from a libuv timer until it ends.
+---Each tick steps while chunks keep arriving, up to STEP_BUDGET_NS, and yields
+---on WAITING, so the editor stays responsive. Settles exactly once; the
+---callback runs on the main loop. Prepare-time errors (binder, catalog) reach
+---the callback before this returns.
+---@param connection DuckDBConnection
+---@param statement ffi.cdata* duckdb_v2_sql_statement_handle[1], borrowed
+---@param values ffi.cdata*? duckdb_v2_value_handle[count], borrowed
+---@param count integer
+---@param callback fun(result: QueryResult?, err: string?)
+---@param interval integer Timer period in ms
+---@return boolean started
+local function drive_async(connection, statement, values, count, callback, interval)
+  local C = duckdb_ffi.C
+  local S = duckdb_ffi.v2_step_status
+  local err = ffi.new("duckdb_v2_error_info_handle[1]")
+  local result = ffi.new("duckdb_v2_result_handle[1]")
+  local msg = take_error(
+    C.duckdb_v2_statement_execute(connection.conn[0], statement[0], nil, values, count, result, err),
+    err
+  )
+  if msg then
+    callback(nil, msg)
+    return false
+  end
+
+  local collector, collect_err = open_collector(result[0])
+  if not collector then
+    C.duckdb_v2_result_destroy(result)
+    callback(nil, collect_err)
+    return false
+  end
+
+  local timer = uv.new_timer()
+  local settled = false
+
+  -- Called from the timer callback, a fast context: stop ticking at once, then
+  -- release the result and run the callback on the main loop.
+  local function settle(query_result, query_err)
+    settled = true
+    timer:stop()
+    timer:close()
+    vim.schedule(function()
+      C.duckdb_v2_result_destroy(result)
+      callback(query_result, query_err)
+    end)
+  end
+
+  local chunk = ffi.new("duckdb_v2_data_chunk_handle[1]")
+  local status = ffi.new("DUCKDB_V2_RESULT_STEP_STATUS[1]")
+  timer:start(0, interval, function()
+    if settled then
+      return
+    end
+    local deadline = uv.hrtime() + STEP_BUDGET_NS
+    while true do
+      local step_err = take_error(C.duckdb_v2_result_step(result[0], chunk, status, err), err)
+      if step_err then
+        return settle(nil, step_err)
+      end
+      local s = tonumber(status[0])
+      if s == S.CHUNK then
+        local ok, chunk_err = add_chunk(collector, chunk[0])
+        C.duckdb_v2_data_chunk_destroy(chunk)
+        if not ok then
+          return settle(nil, chunk_err)
+        end
+      elseif s == S.FINISHED then
+        return settle(finish_collector(collector), nil)
+      elseif s == S.CANCELLED then
+        -- v1 surfaces an interrupted query as this error; task 4.4 replaces
+        -- it with a cancelled outcome.
+        return settle(nil, "[INTERRUPT] INTERRUPT Error: Interrupted!")
+      else
+        return -- WAITING: the work runs on DuckDB's threads; tick again later.
+      end
+      if uv.hrtime() >= deadline then
+        return
+      end
+    end
+  end)
+  return true
+end
+
+---Execute a query without blocking the Neovim event loop, stepping its result
+---from a timer. Cancellable through the returned function or M.interrupt.
+---@param connection DuckDBConnection
+---@param query string One SQL statement
+---@param callback fun(result: QueryResult?, err: string?) Invoked on completion
+---@param opts? { interval_ms?: integer } interval_ms: timer period (default 5)
+---@return fun()|nil cancel Interrupts the in-flight query, or nil if setup failed
+function M.execute_query_async(connection, query, callback, opts)
+  local interval = (opts and opts.interval_ms) or 5
+  local conn_err = check_connection(connection)
+  if conn_err then
+    callback(nil, conn_err)
+    return nil
+  end
+  local statement, parse_err = parse_single(connection, query)
+  if not statement then
+    callback(nil, parse_err)
+    return nil
+  end
+  -- The statement is copied on execute, so it can go as soon as that returns.
+  local started = drive_async(connection, statement, nil, 0, callback, interval)
+  duckdb_ffi.C.duckdb_v2_sql_statement_destroy(statement)
+  if not started then
+    return nil
+  end
+  return function()
+    M.interrupt(connection)
+  end
+end
+
+---Execute a parameterized query without blocking the Neovim event loop.
+---`values` bind positionally ($1..$N or ?) as VARCHAR, which DuckDB casts to
+---each parameter's type; nil or the NULL sentinel binds SQL NULL. The number
+---of values must match the statement's parameter count.
+---@param connection DuckDBConnection
+---@param query string One SQL statement containing parameters
+---@param values table<any> Positional parameter values (1-based)
+---@param callback fun(result: QueryResult?, err: string?) Invoked on completion
+---@param opts? { interval_ms?: integer }
+---@return fun()|nil cancel Interrupts the in-flight query, or nil on setup failure
+function M.execute_query_with_params_async(connection, query, values, callback, opts)
+  local C = duckdb_ffi.C
+  local interval = (opts and opts.interval_ms) or 5
+  local conn_err = check_connection(connection)
+  if conn_err then
+    callback(nil, conn_err)
+    return nil
+  end
+  local statement, parse_err = parse_single(connection, query)
+  if not statement then
+    callback(nil, parse_err)
+    return nil
+  end
+
+  local out = ffi.new("idx_t[1]")
+  local err = ffi.new("duckdb_v2_error_info_handle[1]")
+  local msg = take_error(C.duckdb_v2_sql_statement_get_parameter_count(statement[0], out, err), err)
+  local nparams = tonumber(out[0])
+  if not msg and nparams ~= #values then
+    msg = string.format("Query has %d parameter(s) but %d value(s) supplied", nparams, #values)
+  end
+  local handles
+  if not msg then
+    handles, msg = make_values(connection, values, nparams)
+  end
+  if msg then
+    C.duckdb_v2_sql_statement_destroy(statement)
+    callback(nil, msg)
+    return nil
+  end
+
+  -- Values and statement are copied in on execute, so both go once it returns.
+  local started = drive_async(connection, statement, nparams > 0 and handles or nil, nparams, callback, interval)
+  destroy_values(handles, nparams)
+  C.duckdb_v2_sql_statement_destroy(statement)
+  if not started then
+    return nil
+  end
+  return function()
+    M.interrupt(connection)
+  end
 end
 
 return M

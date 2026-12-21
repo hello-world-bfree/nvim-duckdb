@@ -557,6 +557,29 @@ if not pcall(ffi.typeof, 'duckdb_v2_connection_handle') then
                                                  duckdb_v2_error_info_handle *err);
     DUCKDB_V2_ERROR duckdb_v2_value_get_bigint(duckdb_v2_value_handle value, int64_t *out,
                                                duckdb_v2_error_info_handle *err);
+
+    // async execution: parameters, values and interruption
+    typedef struct _duckdb_v2_factory { void *internal_ptr; } * duckdb_v2_factory_handle;
+    DUCKDB_V2_ERROR duckdb_v2_connection_get_factory(duckdb_v2_connection_handle conn,
+                                                     duckdb_v2_factory_handle *out_factory,
+                                                     duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_connection_interrupt(duckdb_v2_connection_handle conn,
+                                                   duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_sql_statement_get_parameter_count(duckdb_v2_sql_statement_handle statement,
+                                                                idx_t *out_count,
+                                                                duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_factory_create_type_from_id(
+        duckdb_v2_factory_handle factory, DUCKDB_V2_LOGICAL_TYPE_ID type_id,
+        const duckdb_v2_identifier_t *param_names, const duckdb_v2_value_handle *param_values,
+        idx_t param_count, duckdb_v2_logical_type_handle *out_type, duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_value_create_null(duckdb_v2_factory_handle factory,
+                                                duckdb_v2_logical_type_handle type,
+                                                duckdb_v2_value_handle *out_value,
+                                                duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_value_create_varchar(duckdb_v2_factory_handle factory,
+                                                   const duckdb_v2_str *in_value,
+                                                   duckdb_v2_value_handle *out_value,
+                                                   duckdb_v2_error_info_handle *err);
   ]]
 end
 
