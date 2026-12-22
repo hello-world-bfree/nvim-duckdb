@@ -326,6 +326,7 @@ if not pcall(ffi.typeof, 'duckdb_database') then
     void duckdb_destroy_pending(duckdb_pending_result* pending_result);
     const char* duckdb_pending_error(duckdb_pending_result pending_result);
     duckdb_pending_state duckdb_pending_execute_task(duckdb_pending_result pending_result);
+    duckdb_pending_state duckdb_pending_execute_check_state(duckdb_pending_result pending_result);
     duckdb_state duckdb_execute_pending(duckdb_pending_result pending_result, duckdb_result* out_result);
     bool duckdb_pending_execution_is_finished(duckdb_pending_state pending_state);
 

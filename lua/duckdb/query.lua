@@ -832,6 +832,16 @@ function M.interrupt(connection)
   end
 end
 
+---Whether the connection's database runs background worker threads, which
+---execute a pending query without the caller lending its own thread.
+---@param connection DuckDBConnection
+---@return boolean
+local function has_worker_threads(connection)
+  local result = M.execute_query(connection, "SELECT current_setting('threads')::INTEGER")
+  local threads = result and result.rows[1] and tonumber(result.rows[1][1])
+  return threads ~= nil and threads > 1
+end
+
 ---Drive an already-prepared statement to completion via the pending-result
 ---interface, off the main loop. Takes ownership of `prepared` and destroys it
 ---(along with the pending result) when finished.
@@ -841,7 +851,9 @@ end
 ---@param interval integer Timer period in ms
 ---@return boolean started False if the pending result could not be created
 local function drive_prepared_async(connection, prepared, callback, interval)
-  -- Create a pending result that we drive task-by-task.
+  -- Read before the pending result exists: it holds the connection's lock.
+  local poll_only = has_worker_threads(connection)
+
   local pending = ffi.new("duckdb_pending_result[1]")
   local state = duckdb_ffi.C.duckdb_pending_prepared(prepared[0], pending)
   if state ~= 0 then
@@ -882,10 +894,25 @@ local function drive_prepared_async(connection, prepared, callback, interval)
       return
     end
 
-    -- Run a single execution task. Its RETURN VALUE is the authoritative state:
-    -- duckdb_pending_execute_check_state can sit at NO_TASKS_AVAILABLE while the
-    -- query is still progressing, so we key off the task return + is_finished.
-    local pstate = duckdb_ffi.C.duckdb_pending_execute_task(pending[0])
+    -- With worker threads, only poll. execute_task would make this thread take
+    -- a pipeline task and run it in one PARTIAL slice per tick; when that is
+    -- the query's only task (a range() scan), the query ran ~11x slower than
+    -- on a worker (47 s against 4 s on DuckDB 1.5.6), and async specs timed out.
+    -- With threads = 1 there are no workers, so this thread must run the tasks.
+    local pstate
+    if poll_only then
+      pstate = tonumber(duckdb_ffi.C.duckdb_pending_execute_check_state(pending[0]))
+      -- check_state has no case for EXECUTION_FINISHED and reports it as ERROR
+      -- with an empty message (DuckDB 1.5.6 pending-c.cpp). A real error has text.
+      if pstate == PS.ERROR then
+        local err_ptr = duckdb_ffi.C.duckdb_pending_error(pending[0])
+        if err_ptr == nil or err_ptr[0] == 0 then
+          pstate = PS.READY
+        end
+      end
+    else
+      pstate = duckdb_ffi.C.duckdb_pending_execute_task(pending[0])
+    end
 
     if tonumber(pstate) == PS.ERROR then
       local err_ptr = duckdb_ffi.C.duckdb_pending_error(pending[0])
