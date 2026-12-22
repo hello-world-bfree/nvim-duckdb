@@ -875,13 +875,24 @@ end
 ---@param values ffi.cdata*? duckdb_v2_value_handle[count], borrowed
 ---@param count integer
 ---@param callback fun(result: QueryResult?, err: string?)
----@param interval integer Timer period in ms
+---@param opts? { interval_ms?: integer, on_progress?: fun(percent: integer) }
 ---@return boolean started
-local function drive_async(connection, statement, values, count, callback, interval)
+local function drive_async(connection, statement, values, count, callback, opts)
   local C = duckdb_ffi.C
   local S = duckdb_ffi.v2_step_status
+  local interval = (opts and opts.interval_ms) or 5
+  local on_progress = opts and opts.on_progress
   local err = ffi.new("duckdb_v2_error_info_handle[1]")
   local result = ffi.new("duckdb_v2_result_handle[1]")
+
+  -- DuckDB publishes progress only with enable_progress_bar on. Its terminal
+  -- bar is turned off too: it writes to the process's stdout, under the editor.
+  if not connection._progress_enabled
+    and run_sql(connection, "SET enable_progress_bar = true; SET enable_progress_bar_print = false")
+  then
+    connection._progress_enabled = true
+  end
+
   local msg = execute_statement(connection.conn[0], statement, values, count, result)
   if msg then
     callback(nil, msg)
@@ -910,11 +921,33 @@ local function drive_async(connection, statement, values, count, callback, inter
     end)
   end
 
+  -- Reported in whole percents, and only upward: DuckDB's estimate can dip
+  -- between pipelines, and a progress display that goes backwards misleads.
+  local percent = ffi.new("double[1]")
+  local rows_done, rows_total = ffi.new("uint64_t[1]"), ffi.new("uint64_t[1]")
+  local reported = -1
+  local function poll_progress()
+    local code = C.duckdb_v2_connection_progress_get(connection.conn[0], percent, rows_done, rows_total, nil)
+    if tonumber(code) ~= 0 then
+      return
+    end
+    local whole = math.floor(percent[0])
+    if whole > reported then
+      reported = whole
+      vim.schedule(function()
+        on_progress(whole)
+      end)
+    end
+  end
+
   local chunk = ffi.new("duckdb_v2_data_chunk_handle[1]")
   local status = ffi.new("DUCKDB_V2_RESULT_STEP_STATUS[1]")
   timer:start(0, interval, function()
     if settled then
       return
+    end
+    if on_progress then
+      poll_progress()
     end
     local deadline = uv.hrtime() + STEP_BUDGET_NS
     while true do
@@ -951,10 +984,11 @@ end
 ---@param connection DuckDBConnection
 ---@param query string One SQL statement
 ---@param callback fun(result: QueryResult?, err: string?) Invoked on completion
----@param opts? { interval_ms?: integer } interval_ms: timer period (default 5)
+---@param opts? { interval_ms?: integer, on_progress?: fun(percent: integer) } interval_ms: timer period
+---(default 5). on_progress: called on the main loop with each new whole percent,
+---never decreasing, while DuckDB can estimate progress.
 ---@return fun()|nil cancel Interrupts the in-flight query, or nil if setup failed
 function M.execute_query_async(connection, query, callback, opts)
-  local interval = (opts and opts.interval_ms) or 5
   local conn_err = check_connection(connection)
   if conn_err then
     callback(nil, conn_err)
@@ -966,7 +1000,7 @@ function M.execute_query_async(connection, query, callback, opts)
     return nil
   end
   -- The statement is copied on execute, so it can go as soon as that returns.
-  local started = drive_async(connection, statement, nil, 0, callback, interval)
+  local started = drive_async(connection, statement, nil, 0, callback, opts)
   duckdb_ffi.C.duckdb_v2_sql_statement_destroy(statement)
   if not started then
     return nil
@@ -984,11 +1018,10 @@ end
 ---@param query string One SQL statement containing parameters
 ---@param values table<any> Positional parameter values (1-based)
 ---@param callback fun(result: QueryResult?, err: string?) Invoked on completion
----@param opts? { interval_ms?: integer }
+---@param opts? { interval_ms?: integer, on_progress?: fun(percent: integer) } As execute_query_async
 ---@return fun()|nil cancel Interrupts the in-flight query, or nil on setup failure
 function M.execute_query_with_params_async(connection, query, values, callback, opts)
   local C = duckdb_ffi.C
-  local interval = (opts and opts.interval_ms) or 5
   local conn_err = check_connection(connection)
   if conn_err then
     callback(nil, conn_err)
@@ -1018,7 +1051,7 @@ function M.execute_query_with_params_async(connection, query, values, callback, 
   end
 
   -- Values and statement are copied in on execute, so both go once it returns.
-  local started = drive_async(connection, statement, nparams > 0 and handles or nil, nparams, callback, interval)
+  local started = drive_async(connection, statement, nparams > 0 and handles or nil, nparams, callback, opts)
   destroy_values(handles, nparams)
   C.duckdb_v2_sql_statement_destroy(statement)
   if not started then

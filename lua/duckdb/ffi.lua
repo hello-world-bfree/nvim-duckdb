@@ -565,6 +565,10 @@ if not pcall(ffi.typeof, 'duckdb_v2_connection_handle') then
                                                      duckdb_v2_error_info_handle *err);
     DUCKDB_V2_ERROR duckdb_v2_connection_interrupt(duckdb_v2_connection_handle conn,
                                                    duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_connection_progress_get(duckdb_v2_connection_handle conn, double *out_percentage,
+                                                      uint64_t *out_rows_processed,
+                                                      uint64_t *out_total_rows_to_process,
+                                                      duckdb_v2_error_info_handle *err);
     DUCKDB_V2_ERROR duckdb_v2_sql_statement_get_parameter_count(duckdb_v2_sql_statement_handle statement,
                                                                 idx_t *out_count,
                                                                 duckdb_v2_error_info_handle *err);

@@ -115,6 +115,31 @@ describe('async execution', function()
     assert.equals(1, result.row_count)
   end)
 
+  it('reports progress that never decreases during a long scan (v2)', function()
+    if query_module.engine ~= 'v2' then
+      return pending('v2 engine only')
+    end
+    local seen = {}
+    local done, err = false, nil
+    query_module.execute_query_async(conn, LONG_QUERY, function(_, e)
+      done, err = true, e
+    end, { on_progress = function(p)
+      seen[#seen + 1] = p
+    end })
+    vim.wait(60000, function()
+      return done
+    end, 5)
+    assert.is_true(done)
+    assert.is_nil(err)
+    assert.is_true(#seen >= 3, 'progress reported ' .. #seen .. ' time(s)')
+    for i, p in ipairs(seen) do
+      assert.is_true(p >= 0 and p <= 100, 'out of range: ' .. p)
+      if i > 1 then
+        assert.is_true(p > seen[i - 1], string.format('progress went %d -> %d', seen[i - 1], p))
+      end
+    end
+  end)
+
   it('reports execution errors through the callback', function()
     local wait = run_async(query_module.execute_query_async, "SELECT CAST('x' AS INTEGER)")
     local done, result, err = wait()
@@ -219,5 +244,22 @@ describe('cancelling through the plugin (v2)', function()
 
     local result = assert(require('duckdb.query').execute_query(duckdb.session_connection(), 'SELECT 7'))
     assert.same({ { 7 } }, result.rows)
+  end)
+
+  it('shows the progress percentage in the spinner', function()
+    if require('duckdb.query').engine ~= 'v2' then
+      return pending('needs libduckdb >= 2.0')
+    end
+    duckdb.query_session_async(LONG_QUERY, { display = 'none', skip_history = true })
+    vim.wait(60000, function()
+      return duckdb._inflight == nil
+    end, 5)
+    local with_percent = 0
+    for _, m in ipairs(messages) do
+      if m.msg:match('^%[DuckDB%] .* Running query… %d+%%$') then
+        with_percent = with_percent + 1
+      end
+    end
+    assert.is_true(with_percent > 0, 'no spinner message carried a percentage')
   end)
 end)

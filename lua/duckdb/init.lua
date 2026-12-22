@@ -321,10 +321,13 @@ end
 ---
 ---`on_result(result, err, execution_time_ms)` handles the resolved outcome.
 ---
----@param start_fn fun(on_complete: fun(result: QueryResult?, err: string?)): DuckDBConnection?
 ---A cancelled query (`query.CANCELLED`, v2 engine) gets a cancellation notice
 ---instead of `on_result`, then `on_cancel` if given.
 ---
+---`start_fn` receives an `on_progress(percent)` to pass on as
+---`opts.on_progress`; the spinner shows the latest percent it reports.
+---
+---@param start_fn fun(on_complete: fun(r: QueryResult?, e: string?), on_progress: fun(p: integer)): DuckDBConnection?
 ---@param on_result fun(result: QueryResult?, err: string?, execution_time_ms: number)
 ---@param on_cancel fun()? Runs after a cancellation, e.g. to recover a session
 local function run_async(start_fn, on_result, on_cancel)
@@ -334,11 +337,12 @@ local function run_async(start_fn, on_result, on_cancel)
   -- resolves, BEFORE the connection is closed, so no scheduled spinner tick can
   -- run against a torn-down query.
   --
-  -- NOTE: we deliberately do NOT call duckdb_query_progress here. That entry
-  -- point is unsafe to poll while we drive execution through the pending-result
+  -- NOTE: v1 must not call duckdb_query_progress here. That entry point is
+  -- unsafe to poll while execution is driven through the pending-result
   -- interface (it reads executor state that the task loop is mutating) and
-  -- segfaults. The spinner animates without a percentage instead.
+  -- segfaults. Only the v2 engine reports progress, through on_progress.
   local completed = false
+  local percent = nil
 
   local frame = 1
   local spinner = vim.loop.new_timer()
@@ -349,8 +353,9 @@ local function run_async(start_fn, on_result, on_cancel)
       if completed then
         return
       end
+      local suffix = percent and string.format(" %d%%", percent) or ""
       vim.notify(
-        string.format("[DuckDB] %s Running query…", SPINNER_FRAMES[frame]),
+        string.format("[DuckDB] %s Running query…%s", SPINNER_FRAMES[frame], suffix),
         vim.log.levels.INFO
       )
       frame = (frame % #SPINNER_FRAMES) + 1
@@ -379,6 +384,8 @@ local function run_async(start_fn, on_result, on_cancel)
 
     local end_time = vim.uv and vim.uv.hrtime() or vim.loop.hrtime()
     on_result(result, err, math.floor((end_time - start_time) / 1000000))
+  end, function(p)
+    percent = p
   end)
 
   -- Setup failed synchronously: on_complete already fired, so just stop spinner.
@@ -422,8 +429,11 @@ function M.query_async(query, opts)
     return
   end
 
-  run_async(function(on_complete)
-    return query_module.query_buffer_async(query, opts.buffer, on_complete, { interval_ms = opts.interval_ms })
+  run_async(function(on_complete, on_progress)
+    return query_module.query_buffer_async(query, opts.buffer, on_complete, {
+      interval_ms = opts.interval_ms,
+      on_progress = on_progress,
+    })
   end, function(result, query_err, execution_time_ms)
     if not result then
       vim.notify(string.format("[DuckDB] Query failed: %s", query_err), vim.log.levels.ERROR)
@@ -462,7 +472,7 @@ function M.query_script_async(script, opts)
     return
   end
 
-  run_async(function(on_complete)
+  run_async(function(on_complete, on_progress)
     query_module.execute_script_async(conn, script, function(result, err, info)
       if not use_session then
         query_module.close_connection(conn)
@@ -470,7 +480,7 @@ function M.query_script_async(script, opts)
       -- Stash statement info on opts so on_result can surface it.
       opts._script_info = info
       on_complete(result, err)
-    end, { interval_ms = opts.interval_ms })
+    end, { interval_ms = opts.interval_ms, on_progress = on_progress })
     return conn
   end, function(result, query_err, execution_time_ms)
     local info = opts._script_info
@@ -506,13 +516,13 @@ function M.query_params_async(query, values, opts)
     return
   end
 
-  run_async(function(on_complete)
+  run_async(function(on_complete, on_progress)
     return query_module.query_buffer_with_params_async(
       query,
       values,
       opts.buffer,
       on_complete,
-      { interval_ms = opts.interval_ms }
+      { interval_ms = opts.interval_ms, on_progress = on_progress }
     )
   end, function(result, query_err, execution_time_ms)
     if not result then
@@ -661,10 +671,11 @@ function M.query_session_async(query, opts)
     return
   end
 
-  run_async(function(on_complete)
+  run_async(function(on_complete, on_progress)
     -- Session connection is long-lived: do NOT close it in the callback.
     -- run_async needs the connection back, not execute_query_async's cancel function.
-    if not query_module.execute_query_async(conn, query, on_complete, { interval_ms = opts.interval_ms }) then
+    local async_opts = { interval_ms = opts.interval_ms, on_progress = on_progress }
+    if not query_module.execute_query_async(conn, query, on_complete, async_opts) then
       return nil
     end
     return conn
