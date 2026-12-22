@@ -585,6 +585,45 @@ if not pcall(ffi.typeof, 'duckdb_v2_connection_handle') then
                                                    const duckdb_v2_str *in_value,
                                                    duckdb_v2_value_handle *out_value,
                                                    duckdb_v2_error_info_handle *err);
+
+    // append_rows: rows written into a column data collection, bound to an INSERT
+    typedef struct _duckdb_v2_arena { void *internal_ptr; } * duckdb_v2_arena_handle;
+    typedef struct _duckdb_v2_column_data_collection { void *internal_ptr; } * duckdb_v2_column_data_collection_handle;
+    typedef struct _duckdb_v2_column_data_collection_append_state {
+      void *internal_ptr;
+    } * duckdb_v2_column_data_collection_append_state_handle;
+    DUCKDB_V2_ERROR duckdb_v2_data_chunk_create(duckdb_v2_factory_handle factory,
+                                                const duckdb_v2_logical_type_handle *types, idx_t column_count,
+                                                duckdb_v2_data_chunk_handle *out_chunk,
+                                                duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_vector_set_size(duckdb_v2_vector_handle vector, idx_t size,
+                                              duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_vector_set_null(duckdb_v2_vector_handle vector, idx_t row,
+                                              duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_vector_get_data_mutable(duckdb_v2_vector_handle vector, void **out_data,
+                                                      duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_vector_get_arena(duckdb_v2_vector_handle vector, duckdb_v2_arena_handle *out_arena,
+                                               duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_arena_allocate(duckdb_v2_arena_handle arena, idx_t byte_len, uint8_t **out_ptr,
+                                             duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_column_data_collection_create(
+        duckdb_v2_factory_handle factory, const duckdb_v2_logical_type_handle *types_array, idx_t types_count,
+        duckdb_v2_column_data_collection_handle *out_collection, duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_column_data_collection_destroy(duckdb_v2_column_data_collection_handle *collection);
+    DUCKDB_V2_ERROR duckdb_v2_column_data_collection_append_state_create(
+        duckdb_v2_column_data_collection_handle collection,
+        duckdb_v2_column_data_collection_append_state_handle *out_state, duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_column_data_collection_append_state_destroy(
+        duckdb_v2_column_data_collection_append_state_handle *state);
+    DUCKDB_V2_ERROR duckdb_v2_column_data_collection_append(
+        duckdb_v2_column_data_collection_handle collection,
+        duckdb_v2_column_data_collection_append_state_handle state, duckdb_v2_data_chunk_handle chunk,
+        duckdb_v2_error_info_handle *err);
+    DUCKDB_V2_ERROR duckdb_v2_statement_add_collection(duckdb_v2_sql_statement_handle statement,
+                                                       const duckdb_v2_identifier_t *name,
+                                                       duckdb_v2_column_data_collection_handle collection,
+                                                       const duckdb_v2_identifier_t *column_names,
+                                                       idx_t column_count, duckdb_v2_error_info_handle *err);
   ]]
 end
 

@@ -15,6 +15,9 @@ local v2 = require("duckdb.v2")
 
 local T = duckdb_ffi.types
 
+-- DUCKDB_V2_LOGICAL_TYPE_ID of VARCHAR (v1 numbers it 17).
+local V2_VARCHAR = 25
+
 -- Resolved per call, not captured at load: specs reload `duckdb.query` with
 -- `package.loaded` cleared, and the NULL sentinel must be the live module's.
 local function query_module()
@@ -552,6 +555,9 @@ end
 ---@return DuckDBConnection? connection
 ---@return string? error
 function M.create_connection(path)
+  if not duckdb_ffi.lib then
+    return nil, "DuckDB library not loaded"
+  end
   if not duckdb_ffi.has_v2 then
     return nil, "DuckDB C API v2 not available (needs libduckdb >= 2.0)"
   end
@@ -827,7 +833,10 @@ local function make_values(connection, values, count)
     local v = values[i]
     if v == nil or v == NULL then
       if null_type[0] == nil then
-        msg = take_error(C.duckdb_v2_factory_create_type_from_id(factory[0], 25, nil, nil, 0, null_type, err), err)
+        msg = take_error(
+          C.duckdb_v2_factory_create_type_from_id(factory[0], V2_VARCHAR, nil, nil, 0, null_type, err),
+          err
+        )
       end
       if not msg then
         msg = take_error(C.duckdb_v2_value_create_null(factory[0], null_type[0], slot, err), err)
@@ -1060,6 +1069,309 @@ function M.execute_query_with_params_async(connection, query, values, callback, 
   return function()
     M.interrupt(connection)
   end
+end
+
+---Parse `script` into all of its statements up front, so a syntax error in any
+---of them stops the script before the first runs, as v1's
+---duckdb_extract_statements does.
+---@param connection DuckDBConnection
+---@param script string
+---@return ffi.cdata*[]? statements duckdb_v2_sql_statement_handle[1] each, owned by the caller
+---@return string? error
+local function parse_all(connection, script)
+  local C = duckdb_ffi.C
+  local err = ffi.new("duckdb_v2_error_info_handle[1]")
+  local iterator = ffi.new("duckdb_v2_statement_iterator_handle[1]")
+  local msg = take_error(C.duckdb_v2_parse_sql(connection.conn[0], script, true, iterator, err), err)
+  if msg then
+    return nil, msg
+  end
+  local statements = {}
+  while true do
+    local stmt = ffi.new("duckdb_v2_sql_statement_handle[1]")
+    msg = take_error(C.duckdb_v2_statement_iterator_next(iterator[0], stmt, err), err)
+    if msg or stmt[0] == nil then
+      break
+    end
+    statements[#statements + 1] = stmt
+  end
+  C.duckdb_v2_statement_iterator_destroy(iterator)
+  if msg then
+    for _, stmt in ipairs(statements) do
+      C.duckdb_v2_sql_statement_destroy(stmt)
+    end
+    return nil, msg
+  end
+  return statements
+end
+
+---Execute a multi-statement SQL script without blocking the Neovim event loop.
+---Statements run in order, each starting once the previous one finishes, so
+---earlier DDL and DML are visible to later statements. The callback receives
+---the last statement's result; the first failure stops the script. A
+---cancelled statement stops it too, calling back with `query.CANCELLED`.
+---@param connection DuckDBConnection
+---@param script string One or more `;`-separated SQL statements
+---@param callback fun(result: QueryResult?, err: string?, info: { statement_count: integer, executed: integer }?)
+---@param opts? { interval_ms?: integer, on_progress?: fun(percent: integer) } As execute_query_async; progress
+---restarts at each statement.
+---@return fun()|nil cancel Interrupts the in-flight statement, or nil on setup failure
+function M.execute_script_async(connection, script, callback, opts)
+  local C = duckdb_ffi.C
+  local conn_err = check_connection(connection)
+  if conn_err then
+    callback(nil, conn_err)
+    return nil
+  end
+  local statements, parse_err = parse_all(connection, script)
+  if not statements then
+    callback(nil, parse_err)
+    return nil
+  end
+  local count = #statements
+  if count == 0 then
+    callback(nil, "[INVALID_INPUT] No statement to prepare!")
+    return nil
+  end
+
+  local function destroy_from(index)
+    for i = index, count do
+      C.duckdb_v2_sql_statement_destroy(statements[i])
+    end
+  end
+
+  local function run_statement(index)
+    -- drive_async may call back before it returns (an error at execute), so the
+    -- callback frees only the statements after this one; this one is freed
+    -- once drive_async returns, the statement having been copied on execute.
+    drive_async(connection, statements[index], nil, 0, function(result, err)
+      if err then
+        destroy_from(index + 1)
+        callback(nil, err, { statement_count = count, executed = index - 1 })
+      elseif index < count then
+        run_statement(index + 1)
+      else
+        callback(result, nil, { statement_count = count, executed = count })
+      end
+    end, opts)
+    C.duckdb_v2_sql_statement_destroy(statements[index])
+  end
+
+  run_statement(1)
+  return function()
+    M.interrupt(connection)
+  end
+end
+
+-- ============================================================================
+-- Bulk insert
+-- ============================================================================
+
+-- Rows written per chunk: DuckDB's standard vector size.
+local APPEND_CHUNK_ROWS = 2048
+
+-- The name the INSERT reads the bound collection by.
+local APPEND_SOURCE = "__duckdb_append_rows"
+
+---Whether `s` is well-formed UTF-8: no overlong forms, surrogates, or code
+---points above U+10FFFF. vim.iconv cannot check this; from UTF-8 to UTF-8 it
+---returns nil for valid input too.
+---@param s string
+---@return boolean
+local function valid_utf8(s)
+  local i, n = 1, #s
+  while i <= n do
+    local c = s:byte(i)
+    local len
+    local lo, hi = 0x80, 0xBF
+    if c < 0x80 then
+      len = 1
+    elseif c >= 0xC2 and c <= 0xDF then
+      len = 2
+    elseif c >= 0xE0 and c <= 0xEF then
+      len = 3
+      lo = c == 0xE0 and 0xA0 or 0x80
+      hi = c == 0xED and 0x9F or 0xBF
+    elseif c >= 0xF0 and c <= 0xF4 then
+      len = 4
+      lo = c == 0xF0 and 0x90 or 0x80
+      hi = c == 0xF4 and 0x8F or 0xBF
+    else
+      return false
+    end
+    if i + len - 1 > n then
+      return false
+    end
+    for j = i + 1, i + len - 1 do
+      local b = s:byte(j)
+      -- Only the second byte has a narrowed range.
+      local min, max = 0x80, 0xBF
+      if j == i + 1 then
+        min, max = lo, hi
+      end
+      if b < min or b > max then
+        return false
+      end
+    end
+    i = i + len
+  end
+  return true
+end
+
+---Write `rows[first .. first + n - 1]` into a new all-VARCHAR chunk and append
+---it to the collection. Strings of 12 bytes or fewer are inlined in the
+---duckdb_v2_bytes slot; longer ones are copied into the vector's arena.
+---@return string? error
+local function append_chunk(factory, types, width, collection, state, rows, first, n)
+  local C = duckdb_ffi.C
+  local NULL = query_module().NULL
+  local err = ffi.new("duckdb_v2_error_info_handle[1]")
+  local chunk = ffi.new("duckdb_v2_data_chunk_handle[1]")
+  local msg = take_error(C.duckdb_v2_data_chunk_create(factory, types, width, chunk, err), err)
+  if msg then
+    return msg
+  end
+
+  local vector = ffi.new("duckdb_v2_vector_handle[1]")
+  local data = ffi.new("void*[1]")
+  local arena = ffi.new("duckdb_v2_arena_handle[1]")
+  local bytes_ptr = ffi.new("uint8_t*[1]")
+  for col = 0, width - 1 do
+    msg = take_error(C.duckdb_v2_data_chunk_get_vector(chunk[0], col, vector, err), err)
+      or take_error(C.duckdb_v2_vector_set_size(vector[0], n, err), err)
+      or take_error(C.duckdb_v2_vector_get_data_mutable(vector[0], data, err), err)
+      or take_error(C.duckdb_v2_vector_get_arena(vector[0], arena, err), err)
+    if msg then
+      break
+    end
+    local slots = ffi.cast("duckdb_v2_bytes *", data[0])
+    for i = 0, n - 1 do
+      local row = rows[first + i]
+      local cell = row[col + 1]
+      if cell == nil or cell == NULL then
+        msg = take_error(C.duckdb_v2_vector_set_null(vector[0], i, err), err)
+      else
+        local s = tostring(cell)
+        local len = #s
+        -- The collection copies text without validating it; v1's appender
+        -- rejected invalid UTF-8, so this does too.
+        if s:find("[\128-\255]") and not valid_utf8(s) then
+          msg = string.format("Invalid UTF-8 in row %d, column %d", first + i, col + 1)
+        elseif len <= 12 then
+          local slot = slots[i].value.inlined
+          ffi.fill(slot.inlined, 12)
+          slot.length = len
+          ffi.copy(slot.inlined, s, len)
+        else
+          msg = take_error(C.duckdb_v2_arena_allocate(arena[0], len, bytes_ptr, err), err)
+          if not msg then
+            ffi.copy(bytes_ptr[0], s, len)
+            local slot = slots[i].value.pointer
+            slot.length = len
+            ffi.copy(slot.prefix, s, 4)
+            slot.ptr = ffi.cast("char *", bytes_ptr[0])
+          end
+        end
+      end
+      if msg then
+        break
+      end
+    end
+    if msg then
+      break
+    end
+  end
+
+  if not msg then
+    msg = take_error(C.duckdb_v2_column_data_collection_append(collection, state, chunk[0], err), err)
+  end
+  C.duckdb_v2_data_chunk_destroy(chunk)
+  return msg
+end
+
+---Bulk-insert rows into an existing table. v2 has no appender: the rows are
+---written into a column data collection of VARCHAR columns, which an
+---`INSERT INTO table SELECT * FROM <collection>` reads, DuckDB casting each
+---column to the table's type. A nil or the NULL sentinel inserts SQL NULL.
+---Every row must have as many cells as the table has columns.
+---@param connection DuckDBConnection
+---@param table_name string Existing target table, unqualified
+---@param rows table<table> Array of rows; each row an array of cell values
+---@return integer? appended Number of rows appended, or nil on error
+---@return string? error
+function M.append_rows(connection, table_name, rows)
+  local C = duckdb_ffi.C
+  local conn_err = check_connection(connection)
+  if conn_err then
+    return nil, conn_err
+  end
+  local target = '"' .. table_name:gsub('"', '""') .. '"'
+  local width = rows[1] and #rows[1] or 0
+  if #rows == 0 then
+    -- No collection can have zero columns. Probe instead, so a missing table
+    -- still fails as it does through v1's appender.
+    local _, probe_err = run_sql(connection, "SELECT * FROM " .. target .. " LIMIT 0")
+    if probe_err then
+      return nil, probe_err
+    end
+    return 0
+  end
+  for i, row in ipairs(rows) do
+    if #row ~= width or width == 0 then
+      return nil, string.format("Row %d has %d values; row 1 has %d", i, #row, width)
+    end
+  end
+
+  local err = ffi.new("duckdb_v2_error_info_handle[1]")
+  local factory = ffi.new("duckdb_v2_factory_handle[1]")
+  local varchar = ffi.new("duckdb_v2_logical_type_handle[1]")
+  local collection = ffi.new("duckdb_v2_column_data_collection_handle[1]")
+  local state = ffi.new("duckdb_v2_column_data_collection_append_state_handle[1]")
+  local types = ffi.new("duckdb_v2_logical_type_handle[?]", width)
+  local msg = take_error(C.duckdb_v2_connection_get_factory(connection.conn[0], factory, err), err)
+    or take_error(C.duckdb_v2_factory_create_type_from_id(factory[0], V2_VARCHAR, nil, nil, 0, varchar, err), err)
+  if not msg then
+    for i = 0, width - 1 do
+      types[i] = varchar[0]
+    end
+    msg = take_error(C.duckdb_v2_column_data_collection_create(factory[0], types, width, collection, err), err)
+      or take_error(C.duckdb_v2_column_data_collection_append_state_create(collection[0], state, err), err)
+  end
+
+  local first = 1
+  while not msg and first <= #rows do
+    local n = math.min(APPEND_CHUNK_ROWS, #rows - first + 1)
+    msg = append_chunk(factory[0], types, width, collection[0], state[0], rows, first, n)
+    first = first + n
+  end
+
+  if not msg then
+    local statement
+    statement, msg = parse_single(connection, "INSERT INTO " .. target .. " SELECT * FROM " .. APPEND_SOURCE)
+    if statement then
+      local name = ffi.new("duckdb_v2_identifier_t[1]", { { APPEND_SOURCE, #APPEND_SOURCE } })
+      msg = take_error(C.duckdb_v2_statement_add_collection(statement[0], name, collection[0], nil, 0, err), err)
+      if not msg then
+        local result = ffi.new("duckdb_v2_result_handle[1]")
+        msg = execute_statement(connection.conn[0], statement, nil, 0, result)
+        if not msg then
+          local changed = ffi.new("idx_t[1]")
+          msg = take_error(C.duckdb_v2_result_drain(result[0], changed, err), err)
+          C.duckdb_v2_result_destroy(result)
+        end
+      end
+      C.duckdb_v2_sql_statement_destroy(statement)
+    end
+  end
+
+  -- The statement borrowed the collection, so the collection goes last.
+  C.duckdb_v2_column_data_collection_append_state_destroy(state)
+  C.duckdb_v2_column_data_collection_destroy(collection)
+  C.duckdb_v2_logical_type_destroy(varchar)
+  if msg then
+    return nil, msg
+  end
+  return #rows, nil
 end
 
 return M
