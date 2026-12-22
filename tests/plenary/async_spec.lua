@@ -3,6 +3,8 @@
 -- prefix and statement types are not compared: v1's pending-prepared path
 -- reports EXECUTE and leaves some errors unprefixed, where v2 does neither.
 
+local helpers = require('helpers')
+
 -- Long enough on a laptop that the main loop must turn many times before it
 -- ends; the responsiveness test asserts the duration so it cannot pass vacuously.
 local LONG_QUERY = 'SELECT count(*) FROM range(2000000000) t(i) WHERE i % 7 = 3'
@@ -92,10 +94,7 @@ describe('async execution', function()
     assert.same({ { 5 } }, after.rows)
   end)
 
-  it('refuses a second query while one runs, and the first completes (v2)', function()
-    if query_module.engine ~= 'v2' then
-      return pending('v2 engine only')
-    end
+  helpers.it_v2_engine('refuses a second query while one runs, and the first completes', function()
     local wait = run_async(query_module.execute_query_async, LONG_QUERY)
     vim.wait(30)
 
@@ -115,10 +114,7 @@ describe('async execution', function()
     assert.equals(1, result.row_count)
   end)
 
-  it('reports progress that never decreases during a long scan (v2)', function()
-    if query_module.engine ~= 'v2' then
-      return pending('v2 engine only')
-    end
+  helpers.it_v2_engine('reports progress that never decreases during a long scan', function()
     local seen = {}
     local done, err = false, nil
     query_module.execute_query_async(conn, LONG_QUERY, function(_, e)
@@ -218,10 +214,7 @@ describe('cancelling through the plugin (v2)', function()
     require('duckdb.query').use_engine('v1')
   end)
 
-  it('shows a cancellation notice, not an error, and the session stays usable', function()
-    if require('duckdb.query').engine ~= 'v2' then
-      return pending('needs libduckdb >= 2.0')
-    end
+  helpers.it_v2('shows a cancellation notice, not an error, and the session stays usable', function()
     duckdb.query_session_async(LONG_QUERY)
     assert.is_not_nil(duckdb._inflight)
     vim.wait(50)
@@ -246,10 +239,7 @@ describe('cancelling through the plugin (v2)', function()
     assert.same({ { 7 } }, result.rows)
   end)
 
-  it('shows the progress percentage in the spinner', function()
-    if require('duckdb.query').engine ~= 'v2' then
-      return pending('needs libduckdb >= 2.0')
-    end
+  helpers.it_v2('shows the progress percentage in the spinner', function()
     duckdb.query_session_async(LONG_QUERY, { display = 'none', skip_history = true })
     vim.wait(60000, function()
       return duckdb._inflight == nil

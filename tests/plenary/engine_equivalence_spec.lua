@@ -2,6 +2,8 @@
 -- (query-engine spec, "Engines return equivalent results"). Both engines run
 -- against one libduckdb >= 2.0, which exposes both C APIs.
 
+local helpers = require('helpers')
+
 local CASES = {
   "SELECT 1::TINYINT a, 2::SMALLINT b, 3 c, 4::BIGINT d, 5::UTINYINT e, 6::USMALLINT f, 7::UINTEGER g, "
     .. "8::UBIGINT h, 1.5::FLOAT i, 2.25::DOUBLE j, true k, false l",
@@ -82,11 +84,7 @@ describe('engine equivalence', function()
     return out
   end
 
-  it('returns identical results, errors and counts on both engines', function()
-    if not duckdb_ffi.has_v2 then
-      pending('needs libduckdb >= 2.0')
-      return
-    end
+  helpers.it_v2('returns identical results, errors and counts on both engines', function()
     local v1, v2 = run('v1'), run('v2')
     for i, sql in ipairs(CASES) do
       assert.are.same(v1[i], v2[i], sql)
