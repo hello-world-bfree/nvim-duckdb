@@ -30,7 +30,7 @@
 - [x] 4.4 Implement `interrupt` so that a cancelled query reports a cancelled outcome, not an error. Map `ERROR_RESOURCE_IN_USE` to a "connection busy" error. Add specs for both `query-engine` scenarios. Verify that they pass on the `v2` engine.
 - [x] 4.5 Implement progress reporting: set `enable_progress_bar` on each v2 connection, and poll `connection_progress_get` on each tick, echoing the percentage when it is ≥ 0 and has changed. Add a spec asserting that the reported values never decrease over a long scan. Verify that it passes on the `v2` engine.
 - [x] 4.6 Implement `execute_script_async` and `append_rows`. `append_rows` uses a `column_data_collection` plus `statement_add_collection` with `INSERT … SELECT`. Verify that `actions_spec.lua` and `stress_test_spec.lua` pass with `engine = "v2"`.
-- [ ] 4.7 Run the full plenary suite once per engine in the 2.0 CI cells (add an `engine` axis, or a second test step). Verify that both runs produce identical pass sets, which satisfies "Engines return equivalent results".
+- [x] 4.7 Run the full plenary suite once per engine in the 2.0 CI cells (add an `engine` axis, or a second test step). Verify that both runs produce identical pass sets, which satisfies "Engines return equivalent results".
 - [x] 4.8 Document the `engine` option, the restart requirement, the "unstable" label on C API v2, and the cancellation and progress behaviour in `README.md`. Verify that the documented `setup({ engine = "v2" })` example works as written.
 
 ## Workflow follow-up
