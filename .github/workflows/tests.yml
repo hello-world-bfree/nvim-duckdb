@@ -83,14 +83,31 @@ jobs:
         env:
           PLENARY_DIR: /tmp/plenary.nvim
         run: |
+          set -o pipefail
           chmod +x tests/run_tests.sh
-          tests/run_tests.sh
+          mkdir -p tests/output
+          tests/run_tests.sh 2>&1 | tee tests/output/engine-v1.log
+
+      # libduckdb 2.x exposes both C APIs, so these cells run the whole suite a
+      # second time on the v2 engine and require the same tests to pass.
+      - name: Run tests on the v2 engine
+        if: startsWith(matrix.duckdb, '2.')
+        env:
+          PLENARY_DIR: /tmp/plenary.nvim
+          DUCKDB_TEST_ENGINE: v2
+        run: |
+          set -o pipefail
+          tests/run_tests.sh 2>&1 | tee tests/output/engine-v2.log
+
+      - name: Compare engine pass sets
+        if: startsWith(matrix.duckdb, '2.')
+        run: nvim --headless -l tests/compare_engine_runs.lua tests/output/engine-v1.log tests/output/engine-v2.log
 
       - name: Upload test results
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: test-results
+          name: test-results-${{ matrix.os }}-duckdb-${{ matrix.duckdb }}
           path: |
             tests/output/
           retention-days: 7

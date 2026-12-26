@@ -15,6 +15,20 @@ function M.it_v2(desc, fn)
   end
 end
 
+---Declare a test of behaviour only the v2 engine has (DUCKDB_TEST_ENGINE=v2).
+---On the v1 engine it is reported as pending with the suffix "(v2 engine only)",
+---which tests/compare_engine_runs.lua relies on to excuse it from the
+---identical-pass-set check.
+---@param desc string
+---@param fn function
+function M.it_v2_engine(desc, fn)
+  if require('duckdb.query').engine == 'v2' then
+    it(desc, fn)
+  else
+    pending(desc .. ' (v2 engine only)')
+  end
+end
+
 ---Declare a test of the fallback used when C API v2 is missing (libduckdb 1.5).
 ---Against a library that has C API v2, the test is reported as pending.
 ---@param desc string
