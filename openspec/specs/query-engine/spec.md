@@ -60,10 +60,10 @@ On the `v2` engine, the plugin SHALL show the progress of a running query as a p
 - **THEN** the plugin shows a progress percentage that does not decrease over the run
 
 ### Requirement: One running statement per connection
-On the `v2` engine, starting a query on a connection that already has a running statement SHALL fail with an error that says the connection is busy, and SHALL NOT affect the running statement.
+On either engine, starting a query on a connection that already has a running statement SHALL fail at once with an error that says the connection is busy, SHALL NOT wait for the running statement, and SHALL NOT affect the running statement.
 
 #### Scenario: Second query while one is running
-- **GIVEN** `engine = "v2"` is active and a query is running on the session connection
+- **GIVEN** either engine is active and a query is running on the session connection
 - **WHEN** the user starts another query on the session connection
-- **THEN** the second query fails with a "connection busy" error
+- **THEN** the second query fails at once with a "connection busy" error
 - **AND** the first query completes normally
