@@ -255,6 +255,38 @@ either version.
 > written the session database (`session_path`), a 1.5 library cannot read it.
 > Export what you need before downgrading, or run `:DuckDBSessionReset`.
 
+### Execution engine
+
+The `engine` setup option picks which DuckDB C API runs queries.
+
+```lua
+require('duckdb').setup({ engine = 'v2' })
+```
+
+| Value | Runs on | Requires |
+|-------|---------|----------|
+| `'v1'` (default) | DuckDB's original C API | libduckdb 1.5 or later |
+| `'v2'` | DuckDB's C API v2 | libduckdb 2.0 or later |
+
+- **C API v2 is marked "unstable".** DuckDB 2.0 ships it with that label: its
+  functions can change in a later DuckDB release. `'v1'` stays the default
+  until DuckDB drops the label.
+- **Without libduckdb 2.0**, `engine = 'v2'` falls back to `'v1'` and warns
+  once per Neovim session.
+- **Changing the engine needs a Neovim restart.** A connection opened by one
+  engine cannot be used by the other, so connections from before the change
+  stop working.
+- Both engines return the same columns, types, rows and error messages.
+
+The engines differ in how a running query reports itself:
+
+| | `'v1'` | `'v2'` |
+|---|---|---|
+| Cancelling (`<leader>dc`, `:DuckDBCancel`, `duckdb.cancel()`) | Reported as an error: `INTERRUPT Error: Interrupted!` | Notice at INFO level: `[DuckDB] Query cancelled`. The session stays usable. |
+| Progress | Spinner only | Spinner shows a percentage that never decreases, while DuckDB can estimate it |
+| Second query on a connection still running one | Waits for the first to finish, blocking Neovim, then the first fails: `Attempting to execute an unsuccessful or closed pending query result` | Fails at once with `[RESOURCE_IN_USE] Connection busy: a query is already running on this connection`; the first completes |
+| `duckdb.append_rows` when a cell cannot be cast | Rows before the bad cell are kept | Nothing is inserted |
+
 ### Commands
 
 | Command | Description |
@@ -349,6 +381,10 @@ require('duckdb').setup({
   -- Persistent session database
   session_path = nil,        -- Custom path (nil = stdpath('data')/duckdb_session.db)
 
+  -- Query engine: 'v1' or 'v2' (needs libduckdb >= 2.0; restart to change).
+  -- See "Execution engine".
+  engine = 'v1',
+
   -- Hover/inline features
   hover_stats = true,        -- Enable K mapping for column stats
   inline_preview = true,     -- Enable inline result previews
@@ -405,7 +441,7 @@ duckdb.query_params_async('SELECT * FROM buffer WHERE score > $1', { '50' })
 duckdb.import_lines_async({ 'id,name', '1,alice', '2,bob' }, { table_name = 'people' })
 
 -- Low-level: bulk-append rows into an existing table on your own connection
--- (fast appender path; cells bound as VARCHAR, NULL sentinel for SQL NULL).
+-- (cells bound as VARCHAR, NULL sentinel for SQL NULL).
 local n, err = duckdb.append_rows(conn, 'people', { { '3', 'carol' } })
 
 -- Inspect which tables a query references (DuckDB's parser; handles CTEs/joins).
