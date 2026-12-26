@@ -129,16 +129,30 @@ describe('append_rows', function()
     end
   end)
 
-  -- Row count is not asserted: v1's appender keeps the rows appended before
-  -- the cell that fails to cast (duckdb_appender_destroy flushes them), while
-  -- v2's single INSERT writes none.
-  it('fails on a cell that cannot be cast', function()
+  it('writes nothing when a cell cannot be cast', function()
     local appended, err = query_module.append_rows(conn, 't', {
       { 1, 'ok', '2024-01-01' },
       { 'not a number', 'x', '2024-01-01' },
     })
     assert.is_nil(appended)
     assert.is_string(err)
+    assert.are.equal('0', count())
+  end)
+
+  it('writes nothing when a row violates a constraint, and leaves no staging table', function()
+    assert(query_module.execute_query(conn, 'CREATE TABLE k (i INTEGER PRIMARY KEY, s VARCHAR NOT NULL)'))
+    local cases = {
+      { { 1, 'a' }, { 2, query_module.NULL } },
+      { { 1, 'a' }, { 1, 'b' } },
+    }
+    for _, rows in ipairs(cases) do
+      local appended, err = query_module.append_rows(conn, 'k', rows)
+      assert.is_nil(appended)
+      assert.is_string(err)
+      assert.are.equal('0', tostring(assert(query_module.execute_query(conn, 'SELECT count(*) FROM k')).rows[1][1]))
+    end
+    local tables = assert(query_module.execute_query(conn, "SELECT table_name FROM duckdb_tables() WHERE table_name LIKE '__duckdb%'"))
+    assert.are.equal(0, tables.row_count)
   end)
 
   it('accepts no rows, but not a missing table', function()

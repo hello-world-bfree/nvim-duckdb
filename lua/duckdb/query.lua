@@ -756,12 +756,21 @@ local function collect_result(result)
   }
 end
 
+local BUSY_MESSAGE = "[RESOURCE_IN_USE] Connection busy: a query is already running on this connection"
+
 ---Guard a connection before execution. Returns an error string if unusable.
+---A connection is busy while drive_prepared_async runs a statement on it. Any
+---other call would wait on the lock the pending result holds, blocking Neovim
+---until the statement ends, and then the statement fails with "Attempting to
+---execute an unsuccessful or closed pending query result".
 ---@param connection DuckDBConnection
 ---@return string? error
 local function check_connection(connection)
   if connection._closed or not connection.conn then
     return "Connection is closed"
+  end
+  if connection._busy then
+    return BUSY_MESSAGE
   end
   return nil
 end
@@ -868,6 +877,7 @@ local function drive_prepared_async(connection, prepared, callback, interval)
   local PS = duckdb_ffi.pending_state
   local timer = vim.loop.new_timer()
   local finished = false
+  connection._busy = true
 
   -- Tear down FFI handles exactly once, regardless of success/error/cancel.
   local function cleanup()
@@ -886,6 +896,7 @@ local function drive_prepared_async(connection, prepared, callback, interval)
     end
     finished = true
     cleanup()
+    connection._busy = false
     callback(result, err)
   end
 
@@ -1411,12 +1422,19 @@ end
 -- Appender (fast bulk insert)
 -- ============================================================================
 
+local APPEND_STAGING = "__duckdb_append_rows"
+
 ---Bulk-insert rows into an existing table using DuckDB's appender API.
 ---
 ---Every cell is appended as VARCHAR (the M.NULL sentinel or Lua nil appends SQL
 ---NULL); DuckDB casts to each column's declared type. The target table must
 ---already exist with a column count matching each row's length. This is far
 ---faster than generating one INSERT per row.
+---
+---All or nothing: the appender fills a temporary table shaped like the target,
+---and one INSERT ... SELECT moves the rows. Appending to the target directly
+---kept the rows before a failing cell, because duckdb_appender_destroy flushes
+---them.
 ---
 ---Synchronous: the appender is an in-memory fast path, not a planned query.
 ---
@@ -1431,21 +1449,37 @@ function M.append_rows(connection, table_name, rows)
     return nil, conn_err
   end
 
+  local _, create_err = M.execute_query(
+    connection,
+    string.format(
+      "CREATE OR REPLACE TEMP TABLE %s AS SELECT * FROM %s LIMIT 0",
+      APPEND_STAGING,
+      quote_identifier(table_name)
+    )
+  )
+  if create_err then
+    return nil, create_err
+  end
+
+  local function drop_staging()
+    M.execute_query(connection, "DROP TABLE IF EXISTS temp.main." .. APPEND_STAGING)
+  end
+
   local appender = ffi.new("duckdb_appender[1]")
-  -- schema = nil selects the default schema.
-  local state = duckdb_ffi.C.duckdb_appender_create(connection.conn[0], nil, table_name, appender)
+  local state = duckdb_ffi.C.duckdb_appender_create(connection.conn[0], nil, APPEND_STAGING, appender)
   if state ~= 0 then
     local err_ptr = duckdb_ffi.C.duckdb_appender_error(appender[0])
     local msg = err_ptr ~= nil and ffi.string(err_ptr) or "Failed to create appender"
     duckdb_ffi.C.duckdb_appender_destroy(appender)
+    drop_staging()
     return nil, msg
   end
 
-  -- Append every cell. On any failure, surface the appender's error and bail.
   local function fail()
     local err_ptr = duckdb_ffi.C.duckdb_appender_error(appender[0])
     local msg = err_ptr ~= nil and ffi.string(err_ptr) or "Append failed"
     duckdb_ffi.C.duckdb_appender_destroy(appender)
+    drop_staging()
     return nil, msg
   end
 
@@ -1466,12 +1500,21 @@ function M.append_rows(connection, table_name, rows)
     end
   end
 
-  -- Flush commits the appended rows; check for constraint/cast errors here too.
   if duckdb_ffi.C.duckdb_appender_flush(appender[0]) ~= 0 then
     return fail()
   end
-
   duckdb_ffi.C.duckdb_appender_destroy(appender)
+
+  -- The staging table copies column types only, so NOT NULL, CHECK and key
+  -- constraints are enforced here, by the single statement.
+  local _, insert_err = M.execute_query(
+    connection,
+    string.format("INSERT INTO %s SELECT * FROM temp.main.%s", quote_identifier(table_name), APPEND_STAGING)
+  )
+  drop_staging()
+  if insert_err then
+    return nil, insert_err
+  end
   return #rows, nil
 end
 

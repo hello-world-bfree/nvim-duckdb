@@ -94,7 +94,7 @@ describe('async execution', function()
     assert.same({ { 5 } }, after.rows)
   end)
 
-  helpers.it_v2_engine('refuses a second query while one runs, and the first completes', function()
+  it('refuses a second query while one runs, and the first completes', function()
     local wait = run_async(query_module.execute_query_async, LONG_QUERY)
     vim.wait(30)
 

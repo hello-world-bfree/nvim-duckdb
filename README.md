@@ -277,6 +277,10 @@ require('duckdb').setup({ engine = 'v2' })
   engine cannot be used by the other, so connections from before the change
   stop working.
 - Both engines return the same columns, types, rows and error messages.
+- On both engines, a query started on a connection that is still running one
+  fails at once with `[RESOURCE_IN_USE] Connection busy: a query is already
+  running on this connection`, and the running query completes.
+- On both engines, `duckdb.append_rows` inserts every row or none.
 
 The engines differ in how a running query reports itself:
 
@@ -284,8 +288,6 @@ The engines differ in how a running query reports itself:
 |---|---|---|
 | Cancelling (`<leader>dc`, `:DuckDBCancel`, `duckdb.cancel()`) | Reported as an error: `INTERRUPT Error: Interrupted!` | Notice at INFO level: `[DuckDB] Query cancelled`. The session stays usable. |
 | Progress | Spinner only | Spinner shows a percentage that never decreases, while DuckDB can estimate it |
-| Second query on a connection still running one | Waits for the first to finish, blocking Neovim, then the first fails: `Attempting to execute an unsuccessful or closed pending query result` | Fails at once with `[RESOURCE_IN_USE] Connection busy: a query is already running on this connection`; the first completes |
-| `duckdb.append_rows` when a cell cannot be cast | Rows before the bad cell are kept | Nothing is inserted |
 
 ### Commands
 
