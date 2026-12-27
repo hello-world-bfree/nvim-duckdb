@@ -767,8 +767,22 @@ function M.interrupt(connection)
 end
 
 -- Upper bound on how long one timer tick keeps stepping while chunks keep
--- arriving. A step that returns WAITING ends the tick at once instead.
+-- arriving, or while steps run query work on this thread.
 local STEP_BUDGET_NS = 4e6
+
+-- A WAITING step that took longer than this ran query work on this thread;
+-- a shorter one only found the work running on DuckDB's threads. Measured on
+-- DuckDB 2.0.1: 0.3 us for the second kind, 0.2-1.5 ms for the first.
+local STEP_WORKED_NS = 5e4
+
+-- DuckDB schedules a query's tasks when the result is created, and the first
+-- step takes one if no worker thread has picked it up yet (a step is the
+-- executor's ExecuteTask, as in DuckDB 2.0.1 capi_v2_result.cpp). The query then
+-- runs on this thread in slices, 30x slower: a range() scan that takes 2.2 s
+-- ran past 70 s. In a 2-CPU Linux container with a fresh database per query,
+-- stepping at once lost the race in about 1 run in 30, a 5 ms delay in 1 in
+-- 100, and 20 ms in none of 240.
+local FIRST_STEP_DELAY_MS = 20
 
 local uv = vim.uv or vim.loop
 
@@ -951,7 +965,7 @@ local function drive_async(connection, statement, values, count, callback, opts)
 
   local chunk = ffi.new("duckdb_v2_data_chunk_handle[1]")
   local status = ffi.new("DUCKDB_V2_RESULT_STEP_STATUS[1]")
-  timer:start(0, interval, function()
+  timer:start(FIRST_STEP_DELAY_MS, interval, function()
     if settled then
       return
     end
@@ -960,6 +974,7 @@ local function drive_async(connection, statement, values, count, callback, opts)
     end
     local deadline = uv.hrtime() + STEP_BUDGET_NS
     while true do
+      local step_started = uv.hrtime()
       local step_err = take_error(C.duckdb_v2_result_step(result[0], chunk, status, err), err)
       if step_err then
         return settle(nil, step_err)
@@ -975,9 +990,13 @@ local function drive_async(connection, statement, values, count, callback, opts)
         return settle(finish_collector(collector), nil)
       elseif s == S.CANCELLED then
         return settle(nil, query_module().CANCELLED)
-      else
+      elseif uv.hrtime() - step_started < STEP_WORKED_NS then
         return -- WAITING: the work runs on DuckDB's threads; tick again later.
       end
+      -- Otherwise WAITING after running work here. This thread then holds the
+      -- query's task, and DuckDB's threads cannot take it over: ending the tick
+      -- after one step left a range() scan at one slice per tick, which ran
+      -- 70x slower than synchronous and timed out the async specs on Linux CI.
       if uv.hrtime() >= deadline then
         return
       end
