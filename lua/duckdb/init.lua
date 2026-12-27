@@ -17,6 +17,7 @@ local validate_module = require("duckdb.validate")
 ---@field default_format string Default export format (csv, json, table)
 ---@field history_limit number Maximum query history entries (default: 500)
 ---@field scratch_path string? Custom scratch buffer path (nil = stdpath('cache')/duckdb_scratch.sql)
+---@field engine "v1"|"v2" Execution engine: "v1" (default) or "v2" (needs libduckdb >= 2.0; restart to change)
 ---@field inline_preview boolean Enable inline result previews
 ---@field inline_preview_debounce_ms number Debounce for inline previews (default: 500)
 ---@field hover_stats boolean Enable hover stats on K
@@ -34,7 +35,12 @@ M.config = {
   inline_preview_debounce_ms = 500,
   hover_stats = true,
   session_path = nil,
+  engine = "v1",
 }
+
+-- The spec allows one "v2 unavailable" warning per Neovim session, however many
+-- times setup() runs.
+local v2_fallback_warned = false
 
 -- The persistent on-disk session connection, opened lazily and reused across
 -- calls so that imports / CREATE / scratch results survive between queries (and
@@ -126,7 +132,29 @@ function M.setup(opts)
     end
   end
 
+  if opts.engine ~= nil and opts.engine ~= "v1" and opts.engine ~= "v2" then
+    vim.notify(string.format('[DuckDB] Invalid engine %s: must be "v1" or "v2"', vim.inspect(opts.engine)),
+      vim.log.levels.ERROR)
+    return
+  end
+
   M.config = vim.tbl_deep_extend("force", M.config, opts)
+
+  local engine = M.config.engine
+  if engine == "v2" and not ffi_module.has_v2 then
+    if not v2_fallback_warned then
+      v2_fallback_warned = true
+      vim.notify('[DuckDB] The "v2" engine needs DuckDB C API v2 (libduckdb >= 2.0), which is unavailable; '
+        .. 'using the "v1" engine', vim.log.levels.WARN)
+    end
+    engine = "v1"
+  end
+  if engine ~= query_module.engine then
+    -- A handle from one C API cannot serve the other, so the open session
+    -- connection must be closed by the engine that opened it.
+    M.close_session()
+    query_module.use_engine(engine)
+  end
 
   -- Check if DuckDB is available
   local available, err = ffi_module.is_available()
@@ -293,20 +321,28 @@ end
 ---
 ---`on_result(result, err, execution_time_ms)` handles the resolved outcome.
 ---
----@param start_fn fun(on_complete: fun(result: QueryResult?, err: string?)): DuckDBConnection?
+---A cancelled query (`query.CANCELLED`, v2 engine) gets a cancellation notice
+---instead of `on_result`, then `on_cancel` if given.
+---
+---`start_fn` receives an `on_progress(percent)` to pass on as
+---`opts.on_progress`; the spinner shows the latest percent it reports.
+---
+---@param start_fn fun(on_complete: fun(r: QueryResult?, e: string?), on_progress: fun(p: integer)): DuckDBConnection?
 ---@param on_result fun(result: QueryResult?, err: string?, execution_time_ms: number)
-local function run_async(start_fn, on_result)
+---@param on_cancel fun()? Runs after a cancellation, e.g. to recover a session
+local function run_async(start_fn, on_result, on_cancel)
   local start_time = vim.uv and vim.uv.hrtime() or vim.loop.hrtime()
 
   -- Liveness flag for the spinner. Flipped synchronously the instant the work
   -- resolves, BEFORE the connection is closed, so no scheduled spinner tick can
   -- run against a torn-down query.
   --
-  -- NOTE: we deliberately do NOT call duckdb_query_progress here. That entry
-  -- point is unsafe to poll while we drive execution through the pending-result
+  -- NOTE: v1 must not call duckdb_query_progress here. That entry point is
+  -- unsafe to poll while execution is driven through the pending-result
   -- interface (it reads executor state that the task loop is mutating) and
-  -- segfaults. The spinner animates without a percentage instead.
+  -- segfaults. Only the v2 engine reports progress, through on_progress.
   local completed = false
+  local percent = nil
 
   local frame = 1
   local spinner = vim.loop.new_timer()
@@ -317,8 +353,9 @@ local function run_async(start_fn, on_result)
       if completed then
         return
       end
+      local suffix = percent and string.format(" %d%%", percent) or ""
       vim.notify(
-        string.format("[DuckDB] %s Running query…", SPINNER_FRAMES[frame]),
+        string.format("[DuckDB] %s Running query…%s", SPINNER_FRAMES[frame], suffix),
         vim.log.levels.INFO
       )
       frame = (frame % #SPINNER_FRAMES) + 1
@@ -337,8 +374,18 @@ local function run_async(start_fn, on_result)
     stop_spinner()
     M._inflight = nil
 
+    if err == query_module.CANCELLED then
+      vim.notify("[DuckDB] Query cancelled", vim.log.levels.INFO)
+      if on_cancel then
+        on_cancel()
+      end
+      return
+    end
+
     local end_time = vim.uv and vim.uv.hrtime() or vim.loop.hrtime()
     on_result(result, err, math.floor((end_time - start_time) / 1000000))
+  end, function(p)
+    percent = p
   end)
 
   -- Setup failed synchronously: on_complete already fired, so just stop spinner.
@@ -382,8 +429,11 @@ function M.query_async(query, opts)
     return
   end
 
-  run_async(function(on_complete)
-    return query_module.query_buffer_async(query, opts.buffer, on_complete, { interval_ms = opts.interval_ms })
+  run_async(function(on_complete, on_progress)
+    return query_module.query_buffer_async(query, opts.buffer, on_complete, {
+      interval_ms = opts.interval_ms,
+      on_progress = on_progress,
+    })
   end, function(result, query_err, execution_time_ms)
     if not result then
       vim.notify(string.format("[DuckDB] Query failed: %s", query_err), vim.log.levels.ERROR)
@@ -422,7 +472,7 @@ function M.query_script_async(script, opts)
     return
   end
 
-  run_async(function(on_complete)
+  run_async(function(on_complete, on_progress)
     query_module.execute_script_async(conn, script, function(result, err, info)
       if not use_session then
         query_module.close_connection(conn)
@@ -430,7 +480,7 @@ function M.query_script_async(script, opts)
       -- Stash statement info on opts so on_result can surface it.
       opts._script_info = info
       on_complete(result, err)
-    end, { interval_ms = opts.interval_ms })
+    end, { interval_ms = opts.interval_ms, on_progress = on_progress })
     return conn
   end, function(result, query_err, execution_time_ms)
     local info = opts._script_info
@@ -449,7 +499,9 @@ function M.query_script_async(script, opts)
       )
     end
     display_result(result, script, execution_time_ms, opts)
-  end)
+  end, use_session and function()
+    M.recover_session(conn)
+  end or nil)
 end
 
 ---Execute a parameterized query asynchronously. `values` are bound positionally
@@ -464,13 +516,13 @@ function M.query_params_async(query, values, opts)
     return
   end
 
-  run_async(function(on_complete)
+  run_async(function(on_complete, on_progress)
     return query_module.query_buffer_with_params_async(
       query,
       values,
       opts.buffer,
       on_complete,
-      { interval_ms = opts.interval_ms }
+      { interval_ms = opts.interval_ms, on_progress = on_progress }
     )
   end, function(result, query_err, execution_time_ms)
     if not result then
@@ -619,9 +671,14 @@ function M.query_session_async(query, opts)
     return
   end
 
-  run_async(function(on_complete)
+  run_async(function(on_complete, on_progress)
     -- Session connection is long-lived: do NOT close it in the callback.
-    return query_module.execute_query_async(conn, query, on_complete, { interval_ms = opts.interval_ms })
+    -- run_async needs the connection back, not execute_query_async's cancel function.
+    local async_opts = { interval_ms = opts.interval_ms, on_progress = on_progress }
+    if not query_module.execute_query_async(conn, query, on_complete, async_opts) then
+      return nil
+    end
+    return conn
   end, function(result, query_err, execution_time_ms)
     if not result then
       vim.notify(string.format("[DuckDB] Query failed: %s", query_err), vim.log.levels.ERROR)
@@ -629,6 +686,8 @@ function M.query_session_async(query, opts)
       return
     end
     display_result(result, query, execution_time_ms, opts)
+  end, function()
+    M.recover_session(conn)
   end)
 end
 

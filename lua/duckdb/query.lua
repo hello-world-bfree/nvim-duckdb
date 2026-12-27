@@ -19,6 +19,11 @@ M.NULL = setmetatable({}, {
   end,
 })
 
+---The `err` an async callback receives when the query was cancelled rather
+---than failed: `callback(nil, M.CANCELLED)`. Only the v2 engine reports it; v1
+---reports a cancelled query as an INTERRUPT error. Compare by value.
+M.CANCELLED = "Query cancelled"
+
 ---Test whether a result-row value is SQL NULL.
 ---@param value any
 ---@return boolean
@@ -200,7 +205,8 @@ local function format_interval(interval)
     table.insert(parts, string.format("%d days", interval.days))
   end
   if interval.micros ~= 0 then
-    local total_seconds = math.floor(interval.micros / 1000000)
+    -- micros is int64 cdata, which math.floor rejects.
+    local total_seconds = math.floor(tonumber(interval.micros) / 1000000)
     local hours = math.floor(total_seconds / 3600)
     local minutes = math.floor((total_seconds % 3600) / 60)
     local seconds = total_seconds % 60
@@ -525,6 +531,19 @@ end
 
 M._render_value = render_value
 
+-- Shared with query_v2.lua so both engines format values identically. A table,
+-- not functions on M, so use_engine neither snapshots nor swaps it.
+M._format = {
+  timestamp = format_timestamp,
+  timestamp_scaled = format_timestamp_scaled,
+  date = format_date,
+  time = format_time,
+  interval = format_interval,
+  hugeint = format_hugeint,
+  u128_to_decimal = u128_to_decimal,
+  apply_decimal_scale = apply_decimal_scale,
+}
+
 -- ============================================================================
 -- Connection Management
 -- ============================================================================
@@ -737,12 +756,21 @@ local function collect_result(result)
   }
 end
 
+local BUSY_MESSAGE = "[RESOURCE_IN_USE] Connection busy: a query is already running on this connection"
+
 ---Guard a connection before execution. Returns an error string if unusable.
+---A connection is busy while drive_prepared_async runs a statement on it. Any
+---other call would wait on the lock the pending result holds, blocking Neovim
+---until the statement ends, and then the statement fails with "Attempting to
+---execute an unsuccessful or closed pending query result".
 ---@param connection DuckDBConnection
 ---@return string? error
 local function check_connection(connection)
   if connection._closed or not connection.conn then
     return "Connection is closed"
+  end
+  if connection._busy then
+    return BUSY_MESSAGE
   end
   return nil
 end
@@ -813,6 +841,16 @@ function M.interrupt(connection)
   end
 end
 
+---Whether the connection's database runs background worker threads, which
+---execute a pending query without the caller lending its own thread.
+---@param connection DuckDBConnection
+---@return boolean
+local function has_worker_threads(connection)
+  local result = M.execute_query(connection, "SELECT current_setting('threads')::INTEGER")
+  local threads = result and result.rows[1] and tonumber(result.rows[1][1])
+  return threads ~= nil and threads > 1
+end
+
 ---Drive an already-prepared statement to completion via the pending-result
 ---interface, off the main loop. Takes ownership of `prepared` and destroys it
 ---(along with the pending result) when finished.
@@ -822,7 +860,9 @@ end
 ---@param interval integer Timer period in ms
 ---@return boolean started False if the pending result could not be created
 local function drive_prepared_async(connection, prepared, callback, interval)
-  -- Create a pending result that we drive task-by-task.
+  -- Read before the pending result exists: it holds the connection's lock.
+  local poll_only = has_worker_threads(connection)
+
   local pending = ffi.new("duckdb_pending_result[1]")
   local state = duckdb_ffi.C.duckdb_pending_prepared(prepared[0], pending)
   if state ~= 0 then
@@ -837,6 +877,7 @@ local function drive_prepared_async(connection, prepared, callback, interval)
   local PS = duckdb_ffi.pending_state
   local timer = vim.loop.new_timer()
   local finished = false
+  connection._busy = true
 
   -- Tear down FFI handles exactly once, regardless of success/error/cancel.
   local function cleanup()
@@ -855,6 +896,7 @@ local function drive_prepared_async(connection, prepared, callback, interval)
     end
     finished = true
     cleanup()
+    connection._busy = false
     callback(result, err)
   end
 
@@ -863,10 +905,25 @@ local function drive_prepared_async(connection, prepared, callback, interval)
       return
     end
 
-    -- Run a single execution task. Its RETURN VALUE is the authoritative state:
-    -- duckdb_pending_execute_check_state can sit at NO_TASKS_AVAILABLE while the
-    -- query is still progressing, so we key off the task return + is_finished.
-    local pstate = duckdb_ffi.C.duckdb_pending_execute_task(pending[0])
+    -- With worker threads, only poll. execute_task would make this thread take
+    -- a pipeline task and run it in one PARTIAL slice per tick; when that is
+    -- the query's only task (a range() scan), the query ran ~11x slower than
+    -- on a worker (47 s against 4 s on DuckDB 1.5.6), and async specs timed out.
+    -- With threads = 1 there are no workers, so this thread must run the tasks.
+    local pstate
+    if poll_only then
+      pstate = tonumber(duckdb_ffi.C.duckdb_pending_execute_check_state(pending[0]))
+      -- check_state has no case for EXECUTION_FINISHED and reports it as ERROR
+      -- with an empty message (DuckDB 1.5.6 pending-c.cpp). A real error has text.
+      if pstate == PS.ERROR then
+        local err_ptr = duckdb_ffi.C.duckdb_pending_error(pending[0])
+        if err_ptr == nil or err_ptr[0] == 0 then
+          pstate = PS.READY
+        end
+      end
+    else
+      pstate = duckdb_ffi.C.duckdb_pending_execute_task(pending[0])
+    end
 
     if tonumber(pstate) == PS.ERROR then
       local err_ptr = duckdb_ffi.C.duckdb_pending_error(pending[0])
@@ -1365,12 +1422,19 @@ end
 -- Appender (fast bulk insert)
 -- ============================================================================
 
+local APPEND_STAGING = "__duckdb_append_rows"
+
 ---Bulk-insert rows into an existing table using DuckDB's appender API.
 ---
 ---Every cell is appended as VARCHAR (the M.NULL sentinel or Lua nil appends SQL
 ---NULL); DuckDB casts to each column's declared type. The target table must
 ---already exist with a column count matching each row's length. This is far
 ---faster than generating one INSERT per row.
+---
+---All or nothing: the appender fills a temporary table shaped like the target,
+---and one INSERT ... SELECT moves the rows. Appending to the target directly
+---kept the rows before a failing cell, because duckdb_appender_destroy flushes
+---them.
 ---
 ---Synchronous: the appender is an in-memory fast path, not a planned query.
 ---
@@ -1385,21 +1449,37 @@ function M.append_rows(connection, table_name, rows)
     return nil, conn_err
   end
 
+  local _, create_err = M.execute_query(
+    connection,
+    string.format(
+      "CREATE OR REPLACE TEMP TABLE %s AS SELECT * FROM %s LIMIT 0",
+      APPEND_STAGING,
+      quote_identifier(table_name)
+    )
+  )
+  if create_err then
+    return nil, create_err
+  end
+
+  local function drop_staging()
+    M.execute_query(connection, "DROP TABLE IF EXISTS temp.main." .. APPEND_STAGING)
+  end
+
   local appender = ffi.new("duckdb_appender[1]")
-  -- schema = nil selects the default schema.
-  local state = duckdb_ffi.C.duckdb_appender_create(connection.conn[0], nil, table_name, appender)
+  local state = duckdb_ffi.C.duckdb_appender_create(connection.conn[0], nil, APPEND_STAGING, appender)
   if state ~= 0 then
     local err_ptr = duckdb_ffi.C.duckdb_appender_error(appender[0])
     local msg = err_ptr ~= nil and ffi.string(err_ptr) or "Failed to create appender"
     duckdb_ffi.C.duckdb_appender_destroy(appender)
+    drop_staging()
     return nil, msg
   end
 
-  -- Append every cell. On any failure, surface the appender's error and bail.
   local function fail()
     local err_ptr = duckdb_ffi.C.duckdb_appender_error(appender[0])
     local msg = err_ptr ~= nil and ffi.string(err_ptr) or "Append failed"
     duckdb_ffi.C.duckdb_appender_destroy(appender)
+    drop_staging()
     return nil, msg
   end
 
@@ -1420,12 +1500,21 @@ function M.append_rows(connection, table_name, rows)
     end
   end
 
-  -- Flush commits the appended rows; check for constraint/cast errors here too.
   if duckdb_ffi.C.duckdb_appender_flush(appender[0]) ~= 0 then
     return fail()
   end
-
   duckdb_ffi.C.duckdb_appender_destroy(appender)
+
+  -- The staging table copies column types only, so NOT NULL, CHECK and key
+  -- constraints are enforced here, by the single statement.
+  local _, insert_err = M.execute_query(
+    connection,
+    string.format("INSERT INTO %s SELECT * FROM temp.main.%s", quote_identifier(table_name), APPEND_STAGING)
+  )
+  drop_staging()
+  if insert_err then
+    return nil, insert_err
+  end
   return #rows, nil
 end
 
@@ -1480,6 +1569,40 @@ function M.get_referenced_tables(connection, query, qualified)
   duckdb_ffi.C.duckdb_destroy_value(value_ptr)
 
   return tables, nil
+end
+
+-- The v1 public functions, captured before any swap so use_engine("v1") can
+-- restore them after a v2 swap.
+local v1_impl = {}
+for name, value in pairs(M) do
+  if type(value) == "function" then
+    v1_impl[name] = value
+  end
+end
+
+---Name of the engine currently installed on this module.
+---@type "v1"|"v2"
+M.engine = "v1"
+
+---Install an execution engine's public functions on this module table, so every
+---module that requires `duckdb.query` uses it. Open connections must be closed
+---before switching: their handles belong to the previous engine's C API.
+---@param name "v1"|"v2"
+function M.use_engine(name)
+  if name ~= "v1" and name ~= "v2" then
+    error(string.format('[DuckDB] Invalid engine %s: must be "v1" or "v2"', vim.inspect(name)), 2)
+  end
+  for fn_name, fn in pairs(v1_impl) do
+    M[fn_name] = fn
+  end
+  if name == "v2" then
+    for fn_name, fn in pairs(require("duckdb.query_v2")) do
+      if type(fn) == "function" then
+        M[fn_name] = fn
+      end
+    end
+  end
+  M.engine = name
 end
 
 return M

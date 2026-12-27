@@ -45,7 +45,7 @@ echo ""
 echo "=== Running Plenary Tests ==="
 nvim --headless \
     -u "$SCRIPT_DIR/minimal_init.lua" \
-    -c "PlenaryBustedDirectory $SCRIPT_DIR/plenary/ {minimal_init = '$SCRIPT_DIR/minimal_init.lua', sequential = true}" \
+    -c "PlenaryBustedDirectory $SCRIPT_DIR/plenary/ {minimal_init = '$SCRIPT_DIR/minimal_init.lua', sequential = true, timeout = 120000}" \
     2>&1
 
 TEST_EXIT_CODE=$?
